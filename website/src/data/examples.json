@@ -545,7 +545,7 @@
   "cover": {
    "id": "cover",
    "checks": null,
-   "title": "The Lighthouse of Lost Pages — cover wrap",
+   "title": "Moonflower Hours — cover wrap",
    "pages": [
     {
      "src": "/examples/cover/p-1.webp",
@@ -559,10 +559,30 @@
      "label": "1",
      "nodes": [
       {
-       "id": "art",
+       "id": "back-art",
        "kind": "image",
        "r": [
         0.0,
+        0.0,
+        441.0,
+        666.0
+       ]
+      },
+      {
+       "id": "spine",
+       "kind": "rect",
+       "r": [
+        441.0,
+        0.0,
+        484.2,
+        666.0
+       ]
+      },
+      {
+       "id": "front-art",
+       "kind": "image",
+       "r": [
+        484.2,
         0.0,
         925.2,
         666.0
@@ -572,130 +592,164 @@
        "id": "kicker",
        "kind": "text",
        "r": [
-        675.6,
-        65.6,
-        724.4,
-        84.1
+        516.2,
+        46.94,
+        567.88,
+        57.19
        ]
       },
       {
-       "id": "title",
+       "id": "title-1",
+       "kind": "lettering",
+       "r": [
+        512.2,
+        60.0,
+        796.73,
+        135.21
+       ]
+      },
+      {
+       "id": "title-2",
+       "kind": "lettering",
+       "r": [
+        508.2,
+        112.0,
+        800.47,
+        264.89
+       ]
+      },
+      {
+       "id": "from",
        "kind": "text",
        "r": [
-        525.88,
-        81.6,
-        874.13,
-        192.25
+        720.93,
+        46.09,
+        884.2,
+        57.09
+       ]
+      },
+      {
+       "id": "seal",
+       "kind": "group",
+       "r": [
+        793.99,
+        247.79,
+        902.41,
+        356.21
        ]
       },
       {
        "id": "author",
        "kind": "text",
        "r": [
-        641.84,
-        594.19,
-        758.16,
-        623.79
+        627.8,
+        607.69,
+        781.6,
+        623.55
        ]
       },
       {
        "id": "spine-title",
-       "kind": "text",
+       "kind": "lettering",
        "r": [
-        451.16,
-        137.54,
-        470.89,
-        362.46
+        447.97,
+        44.0,
+        471.4,
+        183.85
        ]
       },
       {
        "id": "spine-author",
        "kind": "text",
        "r": [
-        454.52,
-        501.16,
-        469.32,
-        558.84
+        456.99,
+        470.0,
+        466.01,
+        548.67
        ]
       },
       {
-       "id": "imprint",
-       "kind": "group",
+       "id": "spine-imprint",
+       "kind": "path",
        "r": [
-        451.05,
-        609.45,
-        476.15,
-        634.55
+        453.6,
+        616.0,
+        471.6,
+        634.0
        ]
       },
       {
        "id": "hook",
        "kind": "text",
        "r": [
-        48.0,
-        59.1,
-        351.97,
-        114.14
+        44.0,
+        52.11,
+        353.88,
+        107.63
        ]
       },
       {
        "id": "blurb",
        "kind": "text",
        "r": [
-        48.0,
-        142.34,
-        402.13,
-        307.81
+        44.0,
+        154.41,
+        342.53,
+        265.41
        ]
       },
       {
        "id": "reviews",
        "kind": "text",
        "r": [
-        48.0,
-        363.94,
-        281.9,
-        430.28
+        44.0,
+        330.24,
+        323.23,
+        394.07
        ]
       },
       {
-       "id": "publisher",
+       "id": "imprint",
        "kind": "group",
        "r": [
-        47.45,
-        588.45,
-        166.06,
-        614.95
+        44.0,
+        483.0,
+        157.71,
+        503.0
        ]
       },
       {
        "id": "barcode",
        "kind": "group",
        "r": [
-        261.0,
-        535.0,
-        405.0,
-        621.0
+        44.0,
+        540.0,
+        172.0,
+        624.0
        ]
       }
      ]
     }
    ],
    "page_count": 1,
-   "layout_ms": 19.6,
+   "layout_ms": 34.2,
    "issues": 0,
+   "fingerprints": [
+    "458f42c6ec151d8595bb72918fefb7c4"
+   ],
    "pdf": {
     "href": "/examples/cover/cover.pdf",
-    "bytes": 437821
+    "bytes": 1170644
    },
    "json": {
     "href": "/examples/cover/cover.json",
-    "bytes": 7715,
+    "bytes": 11601,
     "path": "website/examples/cover/doc.json"
    },
    "fonts": [
     "Fraunces",
     "Instrument Sans",
+    "JetBrains Mono",
     "Newsreader"
    ]
   },

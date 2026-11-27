@@ -260,7 +260,10 @@ built on it.
 **matenadar** is open source under the Apache License, Version 2.0: see [LICENSE](LICENSE).
 
 <p align="center">
-  <img src="docs/brand/logo.svg" width="56" alt="">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+    <img src="docs/brand/logo.svg" width="56" alt="">
+  </picture>
   <br>
   <sub>Named after the Matenadaran (Մատենադարան), Yerevan's house of manuscripts. The mark is its initial, Մ.</sub>
 </p>

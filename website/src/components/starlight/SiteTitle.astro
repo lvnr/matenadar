@@ -1,6 +1,6 @@
 ---
 /**
- * Starlight's site title, as the landing page's header sets it: the Մ tile,
+ * Starlight’s site title, as the landing page’s header sets it: the Մ mark,
  * the wordmark, and a quiet "Docs". It links back to the landing page.
  */
 import Mark from '../Mark.astro';
@@ -8,7 +8,7 @@ const { siteTitle, siteTitleHref } = Astro.locals.starlightRoute;
 ---
 
 <a href={siteTitleHref} class="mt-site-title" aria-label={`${siteTitle}, home`}>
-	<Mark size={26} />
+	<Mark size={22} />
 	<span class="mt-site-title__name" translate="no">{siteTitle}</span>
 	<span class="mt-site-title__label">Docs</span>
 </a>

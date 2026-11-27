@@ -36,16 +36,18 @@ FONTS = HERE.parent.parent / "website" / "examples" / "fonts"
 W, H = 960, 300  # points: 1280 × 400 px
 
 
-def tile(x, y, size, c):
+def mark(x, y, h, c, box="8 6 94 88"):
     """The mark: Men (Մ), matenadar's initial in Armenian, drawn on a 100-unit
-    grid with a 14-unit stroke, on a rounded tile (as website/public/favicon.svg)."""
+    grid with a 14-unit stroke, and after it a rubric block, the cursor of a
+    page still being set (as website/src/components/Mark.astro). `box` is the
+    view box: snug for a lockup, square ("4 1 100 100") for the logo alone."""
+    bx, by, bw, bh = (float(v) for v in box.split())
     markup = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
-        f'<rect width="100" height="100" rx="24" fill="{c["ink"]}"/>'
-        '<path d="M22.5 14V58A21 21 0 0 0 64.5 58V21H84.5" transform="translate(50 51) scale(0.6) translate(-50 -50)" '
-        f'fill="none" stroke="{c["tile_ink"]}" stroke-width="14" stroke-linejoin="miter"/></svg>'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{box}">'
+        f'<path d="M22.5 14V58A21 21 0 0 0 64.5 58V21H78.5" fill="none" stroke="{c["ink"]}" stroke-width="14" stroke-linejoin="miter"/>'
+        f'<rect x="82.5" y="14" width="14" height="14" fill="{c["rubric"]}"/></svg>'
     )
-    return [{"type": "svg", "x": x, "y": y, "w": size, "h": size, "markup": markup}]
+    return [{"type": "svg", "x": x, "y": y, "w": h * bw / bh, "h": h, "markup": markup}]
 
 
 def bars(x, y, w, rows, step, c, short=None):
@@ -116,7 +118,7 @@ def banner(c):
     mono = {"font": "JetBrains Mono", "color": c["muted"]}
     left = 214
     elements = [
-        *tile(56, 82, 136, c),
+        *mark(58, 96, 106, c),
         {"type": "lettering", "text": "matenadar", "font": "Instrument Sans", "weight": 600, "size": 72, "color": c["ink"],
          "tracking": "-0.045em", "x": left - 3, "y": 70, "decorative": True},
         {"type": "lettering", "text": "Every page, programmable.", "font": "Instrument Serif", "italic": True, "size": 30,
@@ -142,7 +144,7 @@ def logo(c):
         "matenadar": "1",
         "meta": {"title": "matenadar", "author": "matenadar", "lang": "en-US"},
         "design": {"masters": {"art": {"width": size, "height": size, "margins": {"top": 0, "bottom": 0, "left": 0, "right": 0}}}},
-        "content": [{"type": "page", "id": "logo", "master": "art", "fill": "none", "elements": tile(0, 0, size, c)}],
+        "content": [{"type": "page", "id": "logo", "master": "art", "fill": "none", "elements": mark(0, 0, size, c, "4 1 100 100")}],
     }
 
 
@@ -162,6 +164,7 @@ def main():
     for theme, colors in THEMES.items():
         build(binary, f"banner-{theme}", banner(colors))
     build(binary, "logo", logo(THEMES["light"]))
+    build(binary, "logo-dark", logo(THEMES["dark"]))
 
 
 if __name__ == "__main__":

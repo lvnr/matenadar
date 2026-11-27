@@ -156,17 +156,17 @@ p {
 	letter-spacing: -0.012em;
 	white-space: nowrap;
 }
+/* The mark, cut from one colour per part: the glyph in ink, the block in cobalt. */
 .name::before {
 	content: '';
 	display: inline-block;
-	width: 0.8em;
+	width: 0.85em;
 	height: 0.8em;
-	margin-right: 0.3em;
-	vertical-align: -0.09em;
-	background: url(/favicon.svg) center / contain no-repeat;
-}
-[data-theme='dark'] .name::before {
-	filter: invert(1);
+	margin-right: 0.28em;
+	vertical-align: -0.08em;
+	background: linear-gradient(90deg, currentColor 77%, var(--mt-accent) 77%);
+	-webkit-mask: url(/mark.svg) center / contain no-repeat;
+	mask: url(/mark.svg) center / contain no-repeat;
 }
 
 /* ------------------------------------------------------------ construction */
@@ -414,7 +414,7 @@ p {
 .brand {
 	display: inline-flex;
 	align-items: center;
-	gap: 0.65rem;
+	gap: 0.55rem;
 }
 .brand__name {
 	font-size: 1.06rem;

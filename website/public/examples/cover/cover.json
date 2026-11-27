@@ -1,66 +1,73 @@
 {
   "matenadar": "1",
   "meta": {
-    "title": "The Lighthouse of Lost Pages — cover wrap",
-    "author": "Isla Varen", "lang": "en-GB"
+    "title": "Moonflower Hours — cover wrap",
+    "author": "Ines Albrecht", "lang": "en-GB"
   },
   "fonts": ["../fonts"],
   "design": {
     "colors": {
-      "cream": "#f7efe1", "teal": "#023f45", "coral": "#ff9b70",
-      "ink": "#10201f", "white": "#ffffff"
+      "navy": "#0f1d3f", "cream": "#f6ecd8", "gold": "#f2b632",
+      "pink": "#ff4f9a", "mint": "#8fe3c4", "white": "#ffffff"
     },
     "base": {
-      "font": "Newsreader", "size": 11.5, "line_height": 1.42,
+      "font": "Newsreader", "size": 10.4, "line_height": 1.45,
       "color": "cream"
     },
     "styles": {
-      "title": {
-        "font": "Fraunces", "size": 50, "weight": 560,
-        "line_height": 0.98, "tracking": "-0.02em",
-        "align": "center", "variations": {"SOFT": 100, "WONK": 1}
-      },
       "kicker": {
-        "font": "Fraunces", "italic": true, "size": 15,
-        "align": "center", "color": "coral",
-        "variations": {"SOFT": 100}
+        "font": "Instrument Sans", "size": 8.4, "weight": 600,
+        "tracking": "0.3em", "color": "gold"
+      },
+      "from": {
+        "font": "Newsreader", "italic": true, "size": 11,
+        "line_height": 1.3, "color": "mint", "align": "right"
       },
       "author": {
-        "font": "Fraunces", "size": 24, "weight": 500,
-        "align": "center", "tracking": "0.01em",
-        "variations": {"SOFT": 100}
+        "font": "Instrument Sans", "size": 13, "weight": 600,
+        "tracking": "0.34em", "align": "center", "color": "cream"
       },
-      "praise": {
-        "font": "Fraunces", "italic": true, "size": 13,
-        "align": "center", "line_height": 1.3,
-        "variations": {"SOFT": 100}
-      },
-      "spine-title": {
-        "font": "Fraunces", "size": 16, "weight": 560,
-        "align": "center", "variations": {"SOFT": 100}
+      "seal-win": {
+        "font": "Fraunces", "italic": true, "size": 15,
+        "weight": 600, "align": "center", "color": "navy",
+        "line_height": 1,
+        "variations": {"opsz": 72, "SOFT": 100, "WONK": 1}
       },
       "spine-author": {
-        "font": "Fraunces", "size": 12, "weight": 500,
-        "align": "center", "variations": {"SOFT": 100}
+        "font": "Instrument Sans", "size": 7.4, "weight": 600,
+        "tracking": "0.24em", "color": "gold"
       },
       "hook": {
-        "font": "Fraunces", "italic": true, "size": 23,
-        "line_height": 1.16, "tracking": "-0.01em",
-        "variations": {"SOFT": 100}
+        "font": "Fraunces", "italic": true, "size": 24,
+        "weight": 520, "line_height": 1.08, "color": "cream",
+        "variations": {"opsz": 72, "SOFT": 100, "WONK": 1}
       },
       "blurb": {
-        "space_after": "7pt", "hyphenate": true, "align": "justify"
+        "font": "Newsreader", "size": 10.4, "line_height": 1.5,
+        "color": "cream", "space_after": "7pt"
       },
       "quote": {
-        "font": "Newsreader", "italic": true, "size": 11.5,
-        "line_height": 1.35, "space_after": "2pt"
+        "font": "Fraunces", "italic": true, "size": 11.5,
+        "line_height": 1.28, "color": "gold",
+        "variations": {"opsz": 24, "SOFT": 100}
       },
       "source": {
-        "font": "Instrument Sans", "size": 8.5, "weight": 500,
-        "color": "coral", "space_after": "10pt"
+        "font": "Instrument Sans", "size": 6.6, "weight": 600,
+        "tracking": "0.18em", "color": "mint",
+        "space_after": "10pt", "space_before": "3pt"
       },
-      "small": {
-        "font": "Instrument Sans", "size": 7.5, "color": "#6b7372"
+      "imprint": {
+        "font": "Fraunces", "italic": true, "size": 12.5,
+        "weight": 520, "color": "cream",
+        "variations": {"opsz": 24, "SOFT": 100}
+      },
+      "price": {
+        "font": "Instrument Sans", "size": 7.2, "weight": 600,
+        "color": "#0b0b12", "align": "right"
+      },
+      "digits": {
+        "font": "JetBrains Mono", "size": 7.4, "color": "#0b0b12",
+        "align": "center", "tracking": "0.06em"
       }
     },
     "masters": {
@@ -75,146 +82,192 @@
       "type": "page", "id": "wrap", "master": "wrap",
       "elements": [
         {
-          "type": "image", "id": "art", "src": "art/lighthouse.jpg",
-          "x": 0, "y": 0, "w": "12.85in", "h": "9.25in",
-          "focus": [1, 0.5],
-          "alt": "A lighthouse built of stacked old books on a rocky island at dusk; its beam is a stream of loose pages flying out over a teal sea."
+          "type": "image", "id": "back-art", "src": "art/back.jpg",
+          "x": 0, "y": 0, "w": 441.0, "h": 666, "fit": "cover",
+          "focus": [0.5, 0.5],
+          "alt": "Night sky in deep navy; moonflower vines and two luna moths along the edge."
         },
         {
-          "type": "text", "id": "kicker", "x": 520, "y": 64,
-          "w": 360, "style": "kicker", "text": "A novel"
-        },
-        {
-          "type": "text", "id": "title", "x": 520, "y": 88,
-          "w": 360, "style": "title",
-          "text": "The Lighthouse\nof Lost Pages"
-        },
-        {
-          "type": "text", "id": "author", "x": 520, "y": 592,
-          "w": 360, "style": "author", "text": "Isla Varen",
-          "scrim": {
-            "color": "#06262a", "opacity": 0.55, "feather": "26pt",
-            "inset": "12pt", "shape": "ellipse"
+          "type": "rect", "id": "spine", "x": 441.0, "y": 0,
+          "w": 43.19999999999999, "h": 666,
+          "fill": {
+            "gradient": "linear", "angle": 0,
+            "stops": [["#0b1a39", 0], ["#112147", 1]]
           }
         },
         {
-          "type": "text", "id": "spine-title", "x": 472.6, "y": 40,
-          "w": 420, "rotate": 90, "origin": "top-left",
-          "style": "spine-title",
-          "text": "The Lighthouse of Lost Pages"
+          "type": "image", "id": "front-art",
+          "src": "art/front.jpg", "x": 484.2, "y": 0,
+          "w": 441.00000000000006, "h": 666, "fit": "cover",
+          "focus": [0.5, 0.5],
+          "alt": "A risograph night garden: giant moonflowers, luna moths and a gold full moon over a brick wall and an iron gate."
         },
         {
-          "type": "text", "id": "spine-author", "x": 470.6,
-          "y": 470, "w": 120, "rotate": 90, "origin": "top-left",
-          "style": "spine-author", "text": "Isla Varen"
+          "type": "rect", "x": 484.2, "y": 0, "w": 14, "h": 666,
+          "fill": {
+            "gradient": "linear", "angle": 0,
+            "stops": [["#112147", 0], ["#11214700", 1]]
+          }
         },
         {
-          "type": "group", "id": "imprint", "x": 451.6, "y": 610,
-          "w": 24, "h": 24,
+          "type": "text", "id": "kicker", "x": 516.2, "y": 46,
+          "w": 300, "style": "kicker", "text": "A NOVEL"
+        },
+        {
+          "type": "lettering", "id": "title-1", "x": 512.2, "y": 60,
+          "text": "Moonflower", "font": "Fraunces", "italic": true,
+          "weight": 560, "size": 61, "tracking": "-0.012em",
+          "color": "cream",
+          "variations": {"opsz": 144, "SOFT": 100, "WONK": 1}
+        },
+        {
+          "type": "lettering", "id": "title-2", "x": 508.2,
+          "y": 112, "text": "Hours", "font": "Fraunces",
+          "italic": true, "weight": 560, "size": 124,
+          "tracking": "-0.02em", "color": "cream",
+          "variations": {"opsz": 144, "SOFT": 100, "WONK": 1}
+        },
+        {
+          "type": "text", "id": "from", "x": 634.2, "y": 44.4,
+          "w": 250.00000000000006, "style": "from",
+          "text": "From the author of The Salt Year"
+        },
+        {
+          "type": "group", "id": "seal", "x": 800.2, "y": 254,
+          "w": 96, "h": 96, "rotate": -8,
           "children": [
             {
-              "type": "ellipse", "x": 0, "y": 0, "w": 24, "h": 24,
-              "stroke": {"width": 1.1, "color": "cream"}
+              "type": "ellipse", "x": 0, "y": 0, "w": 96, "h": 96,
+              "fill": "gold"
             },
             {
-              "type": "path", "x": 0, "y": 0, "w": 24, "h": 24,
-              "d": "M12 5 L12 19 M8 9 L16 9 M9.5 19 L14.5 19",
-              "stroke": {
-                "width": 1.3, "color": "cream", "cap": "round"
-              }
+              "type": "ellipse", "x": 5, "y": 5, "w": 86, "h": 86,
+              "stroke": {"width": 0.7, "color": "navy"}
+            },
+            {
+              "type": "ellipse", "x": 23, "y": 23, "w": 50, "h": 50,
+              "stroke": {"width": 0.5, "color": "navy"}
+            },
+            {
+              "type": "lettering", "x": 0, "y": 0,
+              "text": "THE LARKSPUR PRIZE · FOR FICTION · 2027 ·",
+              "font": "Instrument Sans", "weight": 700, "size": 7.6,
+              "tracking": "0.17em", "color": "navy",
+              "path": "M 14 48 A 34 34 0 1 1 82 48 A 34 34 0 1 1 14 48",
+              "start": "0%"
+            },
+            {
+              "type": "text", "x": 0, "y": 34, "w": 96,
+              "style": "seal-win", "text": "Winner"
+            },
+            {
+              "type": "path", "x": 44, "y": 54, "w": 8, "h": 8,
+              "viewbox": [0, 0, 8, 8],
+              "d": "M4 0L5 3L8 4L5 5L4 8L3 5L0 4L3 3Z",
+              "fill": "navy"
             }
           ]
         },
         {
-          "type": "text", "id": "hook", "x": 48, "y": 60, "w": 352,
+          "type": "text", "id": "author", "x": 493.2, "y": 606,
+          "w": 423.00000000000006, "style": "author",
+          "text": "INES ALBRECHT"
+        },
+        {
+          "type": "lettering", "id": "spine-title", "x": 471.4,
+          "y": 44, "text": "Moonflower Hours", "font": "Fraunces",
+          "italic": true, "weight": 560, "size": 19,
+          "color": "cream",
+          "variations": {"opsz": 144, "SOFT": 100, "WONK": 1},
+          "rotate": 90, "origin": "top-left"
+        },
+        {
+          "type": "text", "id": "spine-author", "x": 467.2,
+          "y": 470, "w": 130, "rotate": 90, "origin": "top-left",
+          "style": "spine-author", "text": "INES ALBRECHT"
+        },
+        {
+          "type": "path", "id": "spine-imprint", "x": 453.6,
+          "y": 616, "w": 18, "h": 18, "viewbox": [0, 0, 24, 24],
+          "d": "M12 1.5a10.5 10.5 0 1 0 10.5 10.5A8.2 8.2 0 1 1 12 1.5z",
+          "fill": "gold"
+        },
+        {
+          "type": "text", "id": "hook", "x": 44, "y": 54, "w": 320,
           "style": "hook",
-          "text": "Every lighthouse keeps a book.\nThis one keeps all of them."
+          "text": "Some flowers open only for the ones who wait up."
         },
         {
-          "type": "text", "id": "blurb", "x": 48, "y": 140,
-          "w": 352,
+          "type": "text", "id": "blurb", "x": 44, "y": 152,
+          "w": 300,
           "blocks": [
             {
               "type": "p", "style": "blurb",
-              "text": "On the island of Corrach the lighthouse is built from books: every story the sea has ever taken, stacked stone-tight and lit from within. When its keeper vanishes on the longest night of the year, her apprentice, Wren, inherits the light and a single instruction. Never let a page go dark."
+              "text": "Every summer Nell Varga is sent to her grandmother’s house at the edge of the marsh, where the garden is locked at sunset and the moonflowers open after dark. This year the gate is left unlatched."
             },
             {
               "type": "p", "style": "blurb",
-              "text": "But the pages are leaving. Each night more of them lift from the tower and fly out over the water, and with every one that goes, someone on the mainland forgets a little of who they were. To call them home, Wren must sail after them, out past the edge of the chart."
-            }
-          ],
-          "scrim": {
-            "color": "teal", "opacity": 0.62, "feather": "26pt",
-            "inset": "16pt", "radius": "10pt"
-          }
-        },
-        {
-          "type": "text", "id": "reviews", "x": 48, "y": 362,
-          "w": 352,
-          "blocks": [
-            {
-              "type": "p", "style": "quote",
-              "text": "“Tender, strange and impossible to put down.”"
-            },
-            {
-              "type": "p", "style": "source",
-              "text": "The Harbour Review"
-            },
-            {
-              "type": "p", "style": "quote",
-              "text": "“Reads like a lantern held up to the dark.”"
-            },
-            {
-              "type": "p", "style": "source",
-              "text": "Northern Lights Quarterly"
+              "text": "What Nell finds among the vines is a ledger of names, one for every flower, and a promise her grandmother made fifty years ago to someone who is still waiting by the wall."
             }
           ]
         },
         {
-          "type": "group", "id": "publisher", "x": 48, "y": 586,
-          "w": 160, "h": 30,
-          "children": [
+          "type": "text", "id": "reviews", "x": 44, "y": 330,
+          "w": 290,
+          "blocks": [
             {
-              "type": "ellipse", "x": 0, "y": 3, "w": 24, "h": 24,
-              "stroke": {"width": 1.1, "color": "cream"}
+              "type": "p", "style": "quote",
+              "text": "“A spell of a novel: tender, strange and lit from within.”"
             },
             {
-              "type": "path", "x": 0, "y": 3, "w": 24, "h": 24,
-              "d": "M12 5 L12 19 M8 9 L16 9 M9.5 19 L14.5 19",
-              "stroke": {
-                "width": 1.3, "color": "cream", "cap": "round"
-              }
+              "type": "p", "style": "source",
+              "text": "THE EVENING LEDGER"
             },
             {
-              "type": "text", "x": 32, "y": 3, "w": 128,
-              "content": [
-                {
-                  "text": "Lantern House", "font": "Fraunces",
-                  "size": 12, "weight": 560,
-                  "variations": {"SOFT": 100}
-                },
-                {"br": true},
-                {
-                  "text": "Fiction · £10.99",
-                  "font": "Instrument Sans", "size": 7.5,
-                  "color": "coral"
-                }
-              ]
+              "type": "p", "style": "quote",
+              "text": "“I read it in one night and the garden is still in me.”"
+            },
+            {
+              "type": "p", "style": "source",
+              "text": "KESTREL REVIEW OF BOOKS"
             }
           ]
         },
         {
-          "type": "group", "id": "barcode", "x": 261, "y": 535,
-          "w": 144, "h": 86,
+          "type": "group", "id": "imprint", "x": 44, "y": 482,
+          "w": 150, "h": 24,
           "children": [
             {
-              "type": "rect", "x": 0, "y": 0, "w": 144, "h": 86,
-              "fill": "white"
+              "type": "path", "x": 0, "y": 1, "w": 20, "h": 20,
+              "viewbox": [0, 0, 24, 24],
+              "d": "M12 1.5a10.5 10.5 0 1 0 10.5 10.5A8.2 8.2 0 1 1 12 1.5z",
+              "fill": "gold"
             },
             {
-              "type": "text", "x": 0, "y": 36, "w": 144,
-              "style": "small", "set": {"align": "center"},
-              "text": "Barcode area, 2 × 1.2 in"
+              "type": "text", "x": 28, "y": 3.5, "w": 130,
+              "style": "imprint", "text": "Nightjar Books"
+            }
+          ]
+        },
+        {
+          "type": "group", "id": "barcode", "x": 44, "y": 540,
+          "w": 128, "h": 84,
+          "children": [
+            {
+              "type": "rect", "x": 0, "y": 0, "w": 128, "h": 84,
+              "fill": "white", "radius": 2
+            },
+            {
+              "type": "text", "x": 8, "y": 6, "w": 112,
+              "style": "price", "text": "£16.99"
+            },
+            {
+              "type": "svg", "x": 15.5, "y": 18, "w": 96.9, "h": 52,
+              "markup": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 96.90 52\" fill=\"#0b0b12\"><rect x=\"0.00\" y=\"0\" width=\"1.02\" height=\"52\"/><rect x=\"2.04\" y=\"0\" width=\"1.02\" height=\"52\"/><rect x=\"4.08\" y=\"0\" width=\"3.06\" height=\"46\"/><rect x=\"8.16\" y=\"0\" width=\"2.04\" height=\"46\"/><rect x=\"13.26\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"16.32\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"18.36\" y=\"0\" width=\"2.04\" height=\"46\"/><rect x=\"22.44\" y=\"0\" width=\"2.04\" height=\"46\"/><rect x=\"26.52\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"29.58\" y=\"0\" width=\"2.04\" height=\"46\"/><rect x=\"32.64\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"37.74\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"39.78\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"43.86\" y=\"0\" width=\"2.04\" height=\"46\"/><rect x=\"46.92\" y=\"0\" width=\"1.02\" height=\"52\"/><rect x=\"48.96\" y=\"0\" width=\"1.02\" height=\"52\"/><rect x=\"51.00\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"54.06\" y=\"0\" width=\"3.06\" height=\"46\"/><rect x=\"58.14\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"60.18\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"65.28\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"69.36\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"72.42\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"75.48\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"79.56\" y=\"0\" width=\"3.06\" height=\"46\"/><rect x=\"83.64\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"86.70\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"90.78\" y=\"0\" width=\"1.02\" height=\"46\"/><rect x=\"93.84\" y=\"0\" width=\"1.02\" height=\"52\"/><rect x=\"95.88\" y=\"0\" width=\"1.02\" height=\"52\"/></svg>"
+            },
+            {
+              "type": "text", "x": 6, "y": 71, "w": 116,
+              "style": "digits", "text": "9 781234 567897"
             }
           ]
         }

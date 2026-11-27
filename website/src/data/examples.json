@@ -6,6 +6,7 @@
    "title": "Solstice 2027 — festival poster",
    "pages": [
     {
+     "page": 1,
      "src": "/examples/poster/p-1.webp",
      "small": "/examples/poster/p-1-s.webp",
      "w": 1314.0,
@@ -140,11 +141,14 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 27.8,
+   "layout_ms": 18.9,
    "issues": 0,
+   "fingerprints": [
+    "0fdec995dbc38b673c3ea26f1410e726"
+   ],
    "pdf": {
     "href": "/examples/poster/poster.pdf",
-    "bytes": 920127
+    "bytes": 920112
    },
    "json": {
     "href": "/examples/poster/poster.json",
@@ -156,6 +160,15 @@
     "Instrument Sans",
     "Instrument Serif",
     "JetBrains Mono"
+   ],
+   "font_files": [
+    "BricolageGrotesque[opsz,wdth,wght].ttf",
+    "InstrumentSans[wdth,wght].ttf",
+    "InstrumentSerif-Italic.ttf",
+    "JetBrainsMono[wght].ttf"
+   ],
+   "files": [
+    "art/solstice.jpg"
    ]
   },
   "invoice": {
@@ -164,6 +177,7 @@
    "title": "Invoice HV-2027-014",
    "pages": [
     {
+     "page": 1,
      "src": "/examples/invoice/p-1.webp",
      "small": "/examples/invoice/p-1-s.webp",
      "w": 595.28,
@@ -348,7 +362,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 8.7,
+   "layout_ms": 9.0,
    "issues": 0,
    "fingerprints": [
     "592dd3e5264b3421b037b08f3269e5ef"
@@ -366,7 +380,13 @@
     "Instrument Sans",
     "Instrument Serif",
     "JetBrains Mono"
-   ]
+   ],
+   "font_files": [
+    "InstrumentSans[wdth,wght].ttf",
+    "InstrumentSerif-Italic.ttf",
+    "JetBrainsMono[wght].ttf"
+   ],
+   "files": []
   },
   "deck": {
    "id": "deck",
@@ -374,6 +394,7 @@
    "title": "Lucent — Series A",
    "pages": [
     {
+     "page": 1,
      "src": "/examples/deck/p-1.webp",
      "small": "/examples/deck/p-1-s.webp",
      "w": 960.0,
@@ -437,6 +458,7 @@
      ]
     },
     {
+     "page": 2,
      "src": "/examples/deck/p-2.webp",
      "small": "/examples/deck/p-2-s.webp",
      "w": 960.0,
@@ -490,6 +512,7 @@
      ]
     },
     {
+     "page": 3,
      "src": "/examples/deck/p-3.webp",
      "small": "/examples/deck/p-3-s.webp",
      "w": 960.0,
@@ -502,6 +525,7 @@
      "nodes": []
     },
     {
+     "page": 4,
      "src": "/examples/deck/p-4.webp",
      "small": "/examples/deck/p-4-s.webp",
      "w": 960.0,
@@ -526,8 +550,14 @@
     }
    ],
    "page_count": 4,
-   "layout_ms": 11.5,
+   "layout_ms": 9.6,
    "issues": 0,
+   "fingerprints": [
+    "d76f8888eba6ae952f3d20287b6eec2e",
+    "ad16b581e3a0334af7c0b7b210b38f4e",
+    "0032ce85d1fd846a1bcf0296c1f79e19",
+    "d27ab95564130495c963e3c1e0b30ba2"
+   ],
    "pdf": {
     "href": "/examples/deck/deck.pdf",
     "bytes": 206981
@@ -540,6 +570,13 @@
    "fonts": [
     "Geist",
     "Instrument Serif"
+   ],
+   "font_files": [
+    "Geist[wght].ttf",
+    "InstrumentSerif-Regular.ttf"
+   ],
+   "files": [
+    "art/deck-hero.jpg"
    ]
   },
   "cover": {
@@ -548,6 +585,7 @@
    "title": "Moonflower Hours — cover wrap",
    "pages": [
     {
+     "page": 1,
      "src": "/examples/cover/p-1.webp",
      "small": "/examples/cover/p-1-s.webp",
      "w": 925.2,
@@ -732,7 +770,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 34.2,
+   "layout_ms": 34.6,
    "issues": 0,
    "fingerprints": [
     "458f42c6ec151d8595bb72918fefb7c4"
@@ -751,6 +789,17 @@
     "Instrument Sans",
     "JetBrains Mono",
     "Newsreader"
+   ],
+   "font_files": [
+    "Fraunces-Italic[SOFT,WONK,opsz,wght].ttf",
+    "InstrumentSans[wdth,wght].ttf",
+    "JetBrainsMono[wght].ttf",
+    "Newsreader-Italic[opsz,wght].ttf",
+    "Newsreader[opsz,wght].ttf"
+   ],
+   "files": [
+    "art/back.jpg",
+    "art/front.jpg"
    ]
   },
   "magazine": {
@@ -759,6 +808,7 @@
    "title": "Margin, issue 12 — The weight of a letter",
    "pages": [
     {
+     "page": 2,
      "src": "/examples/magazine/p-1.webp",
      "small": "/examples/magazine/p-1-s.webp",
      "w": 612.0,
@@ -802,6 +852,7 @@
      ]
     },
     {
+     "page": 3,
      "src": "/examples/magazine/p-2.webp",
      "small": "/examples/magazine/p-2-s.webp",
      "w": 612.0,
@@ -876,8 +927,13 @@
     }
    ],
    "page_count": 3,
-   "layout_ms": 34.9,
+   "layout_ms": 34.0,
    "issues": 0,
+   "fingerprints": [
+    "ea75e1fcea011b5277c4d11f35400626",
+    "50ad066846e3989e229fb22014a99fac",
+    "b22b0b31a018b75e5a5a70445650de18"
+   ],
    "pdf": {
     "href": "/examples/magazine/magazine.pdf",
     "bytes": 683849
@@ -891,6 +947,17 @@
     "Instrument Sans",
     "Instrument Serif",
     "Newsreader"
+   ],
+   "font_files": [
+    "InstrumentSans[wdth,wght].ttf",
+    "InstrumentSerif-Italic.ttf",
+    "InstrumentSerif-Regular.ttf",
+    "Newsreader-Italic[opsz,wght].ttf",
+    "Newsreader[opsz,wght].ttf"
+   ],
+   "files": [
+    "art/compositor.jpg",
+    "art/loupe.jpg"
    ]
   },
   "menu": {
@@ -899,6 +966,7 @@
    "title": "Citron — dinner menu",
    "pages": [
     {
+     "page": 1,
      "src": "/examples/menu/p-1.webp",
      "small": "/examples/menu/p-1-s.webp",
      "w": 504.0,
@@ -963,8 +1031,11 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 14.4,
+   "layout_ms": 14.5,
    "issues": 0,
+   "fingerprints": [
+    "114c9a44a26e5b3976bcfde70deb04ee"
+   ],
    "pdf": {
     "href": "/examples/menu/menu.pdf",
     "bytes": 548124
@@ -978,6 +1049,15 @@
     "Fraunces",
     "Instrument Sans",
     "Newsreader"
+   ],
+   "font_files": [
+    "Fraunces-Italic[SOFT,WONK,opsz,wght].ttf",
+    "Fraunces[SOFT,WONK,opsz,wght].ttf",
+    "InstrumentSans[wdth,wght].ttf",
+    "Newsreader-Italic[opsz,wght].ttf"
+   ],
+   "files": [
+    "art/citrus.jpg"
    ]
   },
   "calendar": {
@@ -986,6 +1066,7 @@
    "title": "Wall calendar 2028 — January",
    "pages": [
     {
+     "page": 1,
      "src": "/examples/calendar/p-1.webp",
      "small": "/examples/calendar/p-1-s.webp",
      "w": 792.0,
@@ -1110,8 +1191,11 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 19.2,
+   "layout_ms": 19.0,
    "issues": 0,
+   "fingerprints": [
+    "8cc7dbd7778c5c5b4383166f9d8fda90"
+   ],
    "pdf": {
     "href": "/examples/calendar/calendar.pdf",
     "bytes": 760739
@@ -1124,6 +1208,13 @@
    "fonts": [
     "Instrument Sans",
     "Instrument Serif"
+   ],
+   "font_files": [
+    "InstrumentSans[wdth,wght].ttf",
+    "InstrumentSerif-Regular.ttf"
+   ],
+   "files": [
+    "art/lake.jpg"
    ]
   },
   "field-guide": {
@@ -1132,6 +1223,7 @@
    "title": "A Field Guide to Software Bugs (sample pages)",
    "pages": [
     {
+     "page": 6,
      "src": "/examples/field-guide/p-1.webp",
      "small": "/examples/field-guide/p-1-s.webp",
      "w": 432.0,
@@ -1144,6 +1236,7 @@
      "nodes": []
     },
     {
+     "page": 7,
      "src": "/examples/field-guide/p-2.webp",
      "small": "/examples/field-guide/p-2-s.webp",
      "w": 432.0,
@@ -1157,8 +1250,17 @@
     }
    ],
    "page_count": 7,
-   "layout_ms": 36.7,
+   "layout_ms": 31.5,
    "issues": 0,
+   "fingerprints": [
+    "333d88fc31a227695d4edb496d58b99b",
+    "56b33071117e9f499dbf227ff803b829",
+    "0c6b94fb43f574c2b76407fe1ac042d1",
+    "56b33071117e9f499dbf227ff803b829",
+    "7685d0a7582ccf6c85bf052d2d9bdc44",
+    "d03744d77c1b9f8dc4e5196f3da42b85",
+    "68c226ae0995413e98d55aa6361d4bd3"
+   ],
    "pdf": null,
    "json": {
     "href": null,
@@ -1170,7 +1272,9 @@
     "Big Caslon",
     "Caveat",
     "JetBrains Mono"
-   ]
+   ],
+   "font_files": [],
+   "files": []
   },
   "draft": {
    "id": "draft",
@@ -1200,6 +1304,7 @@
    "title": "The Lighthouse of Lost Pages — chapter one, draft",
    "pages": [
     {
+     "page": 1,
      "src": "/examples/draft/p-1.webp",
      "small": "/examples/draft/p-1-s.webp",
      "w": 432.0,
@@ -1256,6 +1361,9 @@
    "page_count": 1,
    "layout_ms": 9.6,
    "issues": 0,
+   "fingerprints": [
+    "fe6f81951e5e5a79021e9b1ca522d59e"
+   ],
    "pdf": {
     "href": "/examples/draft/draft.pdf",
     "bytes": 134375
@@ -1268,6 +1376,14 @@
    "fonts": [
     "Fraunces",
     "Newsreader"
+   ],
+   "font_files": [
+    "Fraunces-Italic[SOFT,WONK,opsz,wght].ttf",
+    "Fraunces[SOFT,WONK,opsz,wght].ttf",
+    "Newsreader[opsz,wght].ttf"
+   ],
+   "files": [
+    "art/keeper.jpg"
    ]
   }
  },
@@ -1602,5 +1718,109 @@
    "layout_ms": 35.0
   }
  ],
- "version": "0.2.0"
+ "version": "0.2.0",
+ "build": {
+  "id": "poster",
+  "steps": [
+   {
+    "count": 0,
+    "label": "An empty sheet",
+    "note": "18 × 24 in, with an eighth of an inch of bleed all round",
+    "src": "/examples/build/step-1.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 1.5
+   },
+   {
+    "count": 1,
+    "label": "The art, to the bleed",
+    "note": "One image, cropped to its focus",
+    "src": "/examples/build/step-2.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 15.8
+   },
+   {
+    "count": 4,
+    "label": "A line of type above",
+    "note": "Two text frames and a rule",
+    "src": "/examples/build/step-3.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 16.6
+   },
+   {
+    "count": 5,
+    "label": "The title, as outlines",
+    "note": "Lettering: drawn, not set, so it can run to the edge",
+    "src": "/examples/build/step-4.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 16.5
+   },
+   {
+    "count": 8,
+    "label": "The lineup",
+    "note": "Three text frames, one style per kind of line",
+    "src": "/examples/build/step-5.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 17.0
+   },
+   {
+    "count": 9,
+    "label": "The dek",
+    "note": "Two lines in the serif, over the hills",
+    "src": "/examples/build/step-6.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 16.9
+   },
+   {
+    "count": 11,
+    "label": "The practical details",
+    "note": "A rule, then the times and the pass",
+    "src": "/examples/build/step-7.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 17.3
+   },
+   {
+    "count": 12,
+    "label": "A QR code that scans",
+    "note": "Drawn as one vector shape",
+    "src": "/examples/build/step-8.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 18.7
+   },
+   {
+    "count": 13,
+    "label": "The colophon",
+    "note": "Turned up the side, where the trim leaves room",
+    "src": "/examples/build/step-9.webp",
+    "px": [
+     828,
+     1100
+    ],
+    "layout_ms": 19.2
+   }
+  ]
+ }
 }

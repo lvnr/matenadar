@@ -1,0 +1,256 @@
+---
+/**
+ * The examples, in one place: a shelf of documents to choose from, then the
+ * chosen one's JSON beside what the engine made of it. The JSON is the file
+ * in `examples/`, the pages are the engine's renders
+ * (scripts/render-examples.py), and the boxes under Inspect are its layout
+ * report. A line of JSON and the box it made light each other up, from
+ * either side. "Edit live" loads the engine itself (WebAssembly) and sets
+ * the page again as the JSON is typed (src/scripts/live.ts).
+ */
+import { jsonLines } from '../../lib/json-lines';
+import Name from '../Name.astro';
+
+export interface Page {
+	page?: number;
+	src: string;
+	small: string;
+	w: number;
+	h: number;
+	px: [number, number];
+	label: string;
+	nodes: { id: string; kind: string; r: [number, number, number, number] }[];
+}
+export interface Example {
+	id: string;
+	pages: Page[];
+	page_count: number;
+	layout_ms: number;
+	issues: number;
+	pdf: { href: string; bytes: number } | null;
+	json: { href: string | null; bytes: number; path: string };
+	fonts: string[];
+	font_files?: string[];
+	files?: string[];
+	/** A hash per page, from the command line: the live engine's must match. */
+	fingerprints?: string[];
+}
+export interface Item {
+	ex: Example;
+	/** The giant word behind the section while this example is chosen; its name on the shelf. */
+	word: string;
+	/** Its size, as the shelf labels it. */
+	size: string;
+	title: string;
+	text: string;
+	/** The file name the panel and the command use. */
+	file: string;
+	/** The JSON shown, when not the whole file (an excerpt). */
+	source: string;
+	excerpt?: string;
+	kind: 'page' | 'poster' | 'deck' | 'spread' | 'cover';
+	/** A line under the result: trim, faces, what to notice. */
+	specs: string[];
+	/** Alternative text for the pages. */
+	alt: string;
+	/** Inches of bleed included in the sheet (poster, cover): marks the trim. */
+	bleed?: number;
+	/** Spine edges in points from the sheet's left (cover). */
+	spine?: [number, number];
+	/** The trim's width and height, as the construction lines label them. */
+	dims?: [string, string];
+}
+
+interface Props {
+	items: Item[];
+}
+
+const { items } = Astro.props;
+const kb = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
+const pct = (v: number, of: number) => `${((v / of) * 100).toFixed(3)}%`;
+const prepared = items.map((it) => {
+	const ids = new Set(it.ex.pages.flatMap((p) => p.nodes.map((n) => n.id)));
+	return { ...it, ids, lines: jsonLines(it.source, ids), name: it.file.replace(/\.json$/, ''), trim: (it.bleed ?? 0) * 72, live: !!it.ex.json.href && !it.excerpt };
+});
+const first = prepared[0];
+---
+
+<section class="showcase" id="examples" aria-labelledby="examples-title" data-guides="examples" data-examples>
+	<div class="showcase__head wrap">
+		<h2 class="section-title" id="examples-title" data-reveal data-baselines>
+			One model. <em>Any document.</em>
+		</h2>
+		<p class="section-lead" data-reveal>
+			Every page here was set by <Name /> from the JSON beside it, as you see it: nothing retouched, nothing mocked up. Point at the page to find the JSON that made it, or at a line to find what it made. Inspect shows the whole layout report; Edit live loads the engine into this page.
+		</p>
+	</div>
+
+	<div class="ex wrap">
+		<div class="ex__shelf" role="tablist" aria-label="Examples" data-shelf>
+			{
+				prepared.map((it, i) => (
+					<button
+						type="button"
+						role="tab"
+						class="ex__pick"
+						id={`ex-tab-${it.ex.id}`}
+						aria-controls={`ex-${it.ex.id}`}
+						aria-selected={i === 0 ? 'true' : 'false'}
+						tabindex={i === 0 ? 0 : -1}
+						data-pick={it.ex.id}
+						data-word={it.word}
+					>
+						<span class="ex__thumb" aria-hidden="true">
+							{(it.kind === 'spread' ? it.ex.pages.slice(0, 2) : it.ex.pages.slice(0, 1)).map((p) => (
+								<img src={p.small} alt="" width={Math.round(p.px[0] * 0.42)} height={Math.round(p.px[1] * 0.42)} style={`--k:${(p.w / p.h).toFixed(4)}`} loading="lazy" decoding="async" />
+							))}
+						</span>
+						<span class="ex__name">{it.word}</span>
+						<span class="ex__size">{it.size}</span>
+					</button>
+				))
+			}
+		</div>
+		<div class="showcase__word" aria-hidden="true"><span data-giant>{first.word}</span></div>
+
+		{
+			prepared.map((it, i) => (
+				<article
+					class:list={['ex__item', `ex__item--${it.kind}`]}
+					id={`ex-${it.ex.id}`}
+					role="tabpanel"
+					aria-labelledby={`ex-tab-${it.ex.id}`}
+					hidden={i !== 0}
+					data-plate
+					data-kind={it.kind}
+					data-ex={it.ex.id}
+					data-json={it.live ? it.ex.json.href : undefined}
+					data-fonts={it.live ? (it.ex.font_files ?? []).join('|') : undefined}
+					data-files={it.live ? (it.ex.files ?? []).join('|') : undefined}
+					data-fp={it.live ? (it.ex.fingerprints ?? []).join(',') : undefined}
+				>
+					<header class="ex__head">
+						<h3 class="ex__title">{it.title}</h3>
+						<p class="ex__text">{it.text}</p>
+					</header>
+					<div class="ex__cols">
+						<div class="ex__code glass" data-code>
+							<div class="code__bar">
+								<span class="code__dots" aria-hidden="true">
+									<i />
+									<i />
+									<i />
+								</span>
+								<span class="code__file">{it.file}</span>
+								<span class="code__meta" data-meta>
+									{it.excerpt ?? `${kb(it.ex.json.bytes)} · ${it.lines.length} lines`}
+								</span>
+								<span class="code__tools">
+									{it.live && (
+										<button class="code__live" type="button" data-live aria-pressed="false">
+											<i class="code__live-dot" aria-hidden="true" />
+											<span data-live-label>Edit live</span>
+										</button>
+									)}
+									<button class="code__copy" type="button" data-copy-from={`#code-${it.ex.id}`} aria-label={`Copy ${it.file}`}>
+										Copy
+									</button>
+								</span>
+							</div>
+							<div class="code__body" data-code-body>
+								<pre class="code__pre" tabindex="0" aria-label={`${it.file}, the document`}><code id={`code-${it.ex.id}`}>{it.lines.map((l) => <span class="ln" data-id={l.id} set:html={l.html + '\n'} />)}</code></pre>
+							</div>
+							<div class="code__run">
+								<span class="code__cmd">
+									<span class="code__prompt" aria-hidden="true">$</span> matenadar build {it.file} -o {it.name}.pdf
+								</span>
+								<span class="code__out" data-run-out>
+									{it.ex.page_count} {it.ex.page_count === 1 ? 'page' : 'pages'} · {it.ex.layout_ms} ms · {it.ex.issues === 1 ? '1 issue' : `${it.ex.issues} issues`}
+								</span>
+							</div>
+						</div>
+
+						<figure class="ex__result" data-result>
+							<div class="stage" data-stage data-dims={it.dims?.join('|')}>
+								<div class="stage__inner">
+									{it.ex.pages.map((p, k) => (
+										<div class:list={['sheet', { 'sheet--active': k === 0 }]} style={`--ar: ${p.w} / ${p.h}; --k: ${(p.w / p.h).toFixed(4)}`} data-sheet={k} data-page={p.page ?? k + 1}>
+											<img
+												src={p.src}
+												srcset={`${p.small} ${Math.round(p.px[0] * 0.42)}w, ${p.src} ${p.px[0]}w`}
+												sizes={it.kind === 'cover' ? '(min-width: 1100px) 50vw, 92vw' : it.kind === 'spread' ? '(min-width: 1100px) 26vw, 46vw' : '(min-width: 1100px) 36vw, 90vw'}
+												width={p.px[0]}
+												height={p.px[1]}
+												alt={k === 0 ? it.alt : ''}
+												loading="lazy"
+												decoding="async"
+												draggable="false"
+											/>
+											<div class="sheet__boxes" aria-hidden="true">
+												{p.nodes.map((n) => (
+													<span
+														class="box"
+														data-id={n.id}
+														data-r={[n.r[0] / p.w, n.r[1] / p.h, n.r[2] / p.w, n.r[3] / p.h].map((v) => v.toFixed(5)).join(',')}
+														style={`left:${pct(n.r[0], p.w)};top:${pct(n.r[1], p.h)};width:${pct(n.r[2] - n.r[0], p.w)};height:${pct(n.r[3] - n.r[1], p.h)}`}
+													>
+														<b>{n.id}</b>
+													</span>
+												))}
+											</div>
+											{it.trim > 0 && <div class="sheet__trim" aria-hidden="true" data-trim style={`--tx:${pct(it.trim, p.w)};--ty:${pct(it.trim, p.h)}`} />}
+											{it.spine && (
+												<div class="sheet__folds" aria-hidden="true">
+													<i style={`left:${pct(it.spine[0], p.w)}`} />
+													<i style={`left:${pct(it.spine[1], p.w)}`} />
+													<span class="fold-label" style={`left:${pct(it.trim + (it.spine[0] - it.trim) / 2, p.w)}`}>
+														Back
+													</span>
+													<span class="fold-label fold-label--spine" style={`left:${pct((it.spine[0] + it.spine[1]) / 2, p.w)}`}>
+														Spine
+													</span>
+													<span class="fold-label" style={`left:${pct((it.spine[1] + p.w - it.trim) / 2, p.w)}`}>
+														Front
+													</span>
+												</div>
+											)}
+										</div>
+									))}
+								</div>
+							</div>
+							{it.kind === 'deck' && (
+								<div class="deck-nav" role="tablist" aria-label="Slides">
+									{it.ex.pages.map((p, k) => (
+										<button type="button" role="tab" class="deck-nav__thumb" aria-selected={k === 0 ? 'true' : 'false'} data-slide={k} aria-label={`Slide ${k + 1}`}>
+											<img src={p.small} alt="" width={Math.round(p.px[0] * 0.42)} height={Math.round(p.px[1] * 0.42)} loading="lazy" decoding="async" />
+										</button>
+									))}
+								</div>
+							)}
+							<figcaption class="ex__caption">
+								<span class="ex__specs">{it.specs.join(' · ')}</span>
+								<span class="ex__actions">
+									{it.ids.size > 0 && (
+										<button class="chip" type="button" data-inspect aria-pressed="false">
+											Inspect
+										</button>
+									)}
+									{it.ex.pdf && (
+										<a class="chip" href={it.ex.pdf.href} download>
+											PDF · {kb(it.ex.pdf.bytes)}
+										</a>
+									)}
+									{it.ex.json.href && (
+										<a class="chip" href={it.ex.json.href} download>
+											JSON
+										</a>
+									)}
+								</span>
+							</figcaption>
+						</figure>
+					</div>
+				</article>
+			))
+		}
+	</div>
+</section>

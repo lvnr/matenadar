@@ -3,16 +3,21 @@
  * through a drawing before it is inked: two rails at the edges of the
  * sheet, the baselines and cap heights of the big headlines, the trims of
  * the example pages carried out to the rails with crop ticks and their
- * sizes, rings where something is centred. Each section draws its own in
- * an SVG behind its content, measured from the page as laid out, so the
- * lines scroll with it and meet the next section's.
+ * sizes, rings where something is centred. Each section draws its own in an
+ * SVG behind its content, measured from the page as laid out, so the lines
+ * scroll with it and meet the next section's.
  *
- * Near the pointer a light runs along them and leaves a fading trail. Its
- * ink follows where the line sits on the page (cyan at the head, through
- * cobalt and violet to magenta and orange at the foot), it burns brightest
- * in the middle of the screen, and on the rails it carries on into the
- * next section.
+ * The light: near the pointer, one soft circle of the process inks (cyan,
+ * cobalt, magenta, yellow) turning slowly, seen only through what the
+ * construction draws: its lines and marks, the hero's screen of dots, the
+ * outlines of the big words. It follows the pointer a beat late and goes
+ * out a while after the pointer rests. Only a small canvas round it is
+ * painted, in the sections it reaches, and nothing is drawn while it is
+ * out. On a screen that shows more than paper white, its middle burns
+ * brighter than white (light-hot.ts).
  */
+
+import { Hot } from './light-hot';
 
 const NS = 'http://www.w3.org/2000/svg';
 type Pt = [number, number];
@@ -25,52 +30,70 @@ interface Box {
 	y2: number;
 }
 
-interface Guide {
-	pts: Pt[];
-	cum: number[];
-	total: number;
-	last: number;
-	key?: string;
-	touch?: Pulse;
+/** A big word's outline as the light finds it: its letters where they would be untranslated. */
+interface Word {
+	/** The element whose transform moves the word (a drift, a marquee). */
+	carrier: HTMLElement;
+	font: string;
+	size: number;
+	glyphs: { ch: string; x: number; y: number }[];
 }
 
-interface Sprite {
-	grad: SVGLinearGradientElement;
-	stops: SVGStopElement[];
-	glow: SVGPathElement;
-	core: SVGPathElement;
+interface Label {
+	text: string;
+	x: number;
+	y: number;
+	align: CanvasTextAlign;
+	rotate: number;
 }
 
-interface Pulse {
-	layer: Layer;
-	g: Guide;
-	s: number;
-	dir: 1 | -1;
-	speed: number;
-	len: number;
-	age: number;
-	life: number;
-	amp: number;
-	handed: boolean;
-	still: boolean;
-	sprite?: Sprite;
+/** A screen of dots (the hero's paper), and the fade its CSS mask gives it. */
+interface Screen {
+	x: number;
+	y: number;
+	w: number;
+	h: number;
+	pitch: number;
+	r: number;
+	alpha: number;
+	/** Ellipse centre and radii as shares of the box, and the gradient's stops. */
+	fade: [number, number, number, number, number, number] | null;
+}
+
+interface Light {
+	canvas: HTMLCanvasElement;
+	ctx: CanvasRenderingContext2D;
+	hot: Hot | null;
+	side: number;
+	dpr: number;
+	at: string;
+	on: boolean;
+	/** Screens' dot tiles, made for this canvas. */
+	tiles: Map<string, CanvasPattern>;
 }
 
 interface Layer {
 	el: HTMLElement;
 	kind: string;
 	svg: SVGSVGElement;
-	defs: SVGDefsElement;
 	base: SVGGElement;
-	fx: SVGGElement;
-	guides: Guide[];
-	free: Sprite[];
-	top: number;
 	width: number;
 	height: number;
 	visible: boolean;
 	drawn: boolean;
-	uid: string;
+	/** When its lines began drawing in, and when they will all be drawn: the light waits for them. */
+	drawnAt: number;
+	readyAt: number;
+	// What the light finds.
+	strokes: Path2D;
+	dashes: Path2D[];
+	nodes: Path2D;
+	labels: Label[];
+	words: Word[];
+	screens: Screen[];
+	marks: number;
+	keyed: Map<string, string[]>;
+	light: Light | null;
 }
 
 // ------------------------------------------------------------------ geometry
@@ -113,61 +136,12 @@ function union(boxes: Box[]): Box {
 	return box(x, y, x2 - x, y2 - y);
 }
 
-function circlePts(cx: number, cy: number, r: number, n = 96): Pt[] {
-	const pts: Pt[] = [];
-	for (let i = 0; i <= n; i++) {
-		const a = (i / n) * Math.PI * 2 - Math.PI / 2;
-		pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
-	}
-	return pts;
-}
-
-function guide(pts: Pt[], key?: string): Guide {
-	const cum = [0];
-	for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
-	return { pts, cum, total: cum[cum.length - 1], last: 0, key };
-}
-
-/** The point at distance s along a guide, and the direction there. */
-function at(g: Guide, s: number): { p: Pt; t: Pt } {
-	s = Math.max(0, Math.min(g.total, s));
-	let i = 1;
-	while (i < g.pts.length - 1 && g.cum[i] < s) i++;
-	const a = g.pts[i - 1];
-	const b = g.pts[i];
-	const seg = g.cum[i] - g.cum[i - 1] || 1;
-	const u = (s - g.cum[i - 1]) / seg;
-	return { p: [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], t: [(b[0] - a[0]) / seg, (b[1] - a[1]) / seg] };
-}
-
-/** The part of a guide between two distances, as path data. */
-function span(g: Guide, s0: number, s1: number) {
-	const a = Math.max(0, Math.min(s0, s1));
-	const b = Math.min(g.total, Math.max(s0, s1));
-	const pts: Pt[] = [at(g, a).p];
-	for (let i = 1; i < g.pts.length - 1; i++) if (g.cum[i] > a && g.cum[i] < b) pts.push(g.pts[i]);
-	pts.push(at(g, b).p);
-	return 'M' + pts.map((p) => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join('L');
-}
-
-/** Distance from a point to a guide, and how far along it the nearest point is. */
-function nearest(g: Guide, x: number, y: number) {
-	let best = Infinity;
-	let s = 0;
-	for (let i = 1; i < g.pts.length; i++) {
-		const [ax, ay] = g.pts[i - 1];
-		const [bx, by] = g.pts[i];
-		const dx = bx - ax;
-		const dy = by - ay;
-		const l2 = dx * dx + dy * dy || 1;
-		const u = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2));
-		const d = Math.hypot(x - (ax + dx * u), y - (ay + dy * u));
-		if (d < best) {
-			best = d;
-			s = g.cum[i - 1] + u * Math.sqrt(l2);
-		}
-	}
-	return { d: best, s };
+/** An element's translation now, from its transform. */
+function shift(el: HTMLElement): Pt {
+	const t = getComputedStyle(el).transform;
+	if (!t || t === 'none') return [0, 0];
+	const m = new DOMMatrixReadOnly(t);
+	return [m.m41, m.m42];
 }
 
 // ------------------------------------------------------------------ type metrics
@@ -175,8 +149,10 @@ function nearest(g: Guide, x: number, y: number) {
 const metricsCache = new Map<string, { asc: number; cap: number; xh: number; up: number }>();
 const mctx = document.createElement('canvas').getContext('2d');
 
+const fontOf = (cs: CSSStyleDeclaration) => `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+
 function metrics(cs: CSSStyleDeclaration) {
-	const font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+	const font = fontOf(cs);
 	let m = metricsCache.get(font);
 	if (m || !mctx) return m ?? { asc: 0.9 * parseFloat(cs.fontSize), cap: 0.7 * parseFloat(cs.fontSize), xh: 0.5 * parseFloat(cs.fontSize), up: 0.75 * parseFloat(cs.fontSize) };
 	mctx.font = font;
@@ -240,21 +216,34 @@ function rails(): [number, number] | null {
 
 // ------------------------------------------------------------------ drawing
 
-type Opts = { shine?: boolean; key?: string; draw?: boolean };
+/**
+ * `light: false` keeps a line out of the light; `draw: false` lights a line
+ * something else draws; `key` names it for trace(); `seq` and `dur` time its
+ * drawing in (ms), where a section draws its own in an order of its own.
+ */
+type Opts = { light?: boolean; key?: string; draw?: boolean; seq?: number; dur?: number };
 
 function pen(L: Layer) {
-	const mk = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number>, parent: Element = L.base) => {
+	const mk = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number>, o: Opts = {}) => {
 		const e = document.createElementNS(NS, tag);
 		for (const k in attrs) e.setAttribute(k, String(attrs[k]));
-		parent.append(e);
+		if (o.seq != null) e.dataset.seq = String(o.seq);
+		if (o.dur != null) e.dataset.dur = String(o.dur);
+		L.base.append(e);
 		return e;
 	};
+	const lit = (path: Path2D, dashed = false) => {
+		if (dashed) L.dashes.push(path);
+		else L.strokes.addPath(path);
+		L.marks++;
+	};
 	const poly = (pts: Pt[], cls = 'g', o: Opts = {}) => {
-		if (o.draw !== false) {
-			const d = 'M' + pts.map((p) => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join('L');
-			mk('path', cls.includes('dash') ? { d, class: cls } : { d, class: cls, pathLength: 1 });
-		}
-		if (o.shine !== false && pts.length > 1) L.guides.push(guide(pts, o.key));
+		if (pts.length < 2) return;
+		const d = 'M' + pts.map((p) => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join('L');
+		const dashed = cls.includes('dash');
+		if (o.draw !== false) mk('path', dashed ? { d, class: cls } : { d, class: cls, pathLength: 1 }, o);
+		if (o.key) L.keyed.set(o.key, [...(L.keyed.get(o.key) ?? []), d]);
+		if (o.light !== false) lit(new Path2D(d), dashed);
 	};
 	const line = (x1: number, y1: number, x2: number, y2: number, cls = 'g', o: Opts = {}) => {
 		if (Math.abs(x1 - x2) < 0.01) x1 = x2 = crisp(x1);
@@ -269,51 +258,105 @@ function pen(L: Layer) {
 			o,
 		);
 	};
+	const path = (d: string, cls: string, o: Opts = {}) => {
+		mk('path', { d, class: cls }, o);
+		if (o.light !== false) lit(new Path2D(d));
+	};
 	return {
 		poly,
 		line,
-		ghost: (pts: Pt[], key?: string) => poly(pts, '', { draw: false, key }),
+		path,
+		ghost: (pts: Pt[]) => poly(pts, '', { draw: false }),
 		circle(cx: number, cy: number, r: number, cls = 'g', o: Opts = {}) {
-			if (o.draw !== false) mk('circle', cls.includes('dash') ? { cx, cy, r, class: cls } : { cx, cy, r, class: cls, pathLength: 1 });
-			if (o.shine !== false) L.guides.push(guide(circlePts(cx, cy, r), o.key));
+			const dashed = cls.includes('dash');
+			if (o.draw !== false) mk('circle', dashed ? { cx, cy, r, class: cls } : { cx, cy, r, class: cls, pathLength: 1 }, o);
+			if (o.light !== false) {
+				// From three o'clock and clockwise, as SVG draws a circle, so the dashes meet.
+				const c = new Path2D();
+				c.moveTo(cx + r, cy);
+				c.arc(cx, cy, r, 0, Math.PI * 2);
+				lit(c, dashed);
+			}
 		},
-		node(x: number, y: number, s = 5) {
-			mk('rect', { x: crisp(x) - s / 2, y: crisp(y) - s / 2, width: s, height: s, class: 'g-node' });
+		node(x: number, y: number, s = 5, o: Opts = {}) {
+			const x0 = crisp(x) - s / 2;
+			const y0 = crisp(y) - s / 2;
+			mk('rect', { x: x0, y: y0, width: s, height: s, class: 'g-node' }, o);
+			L.nodes.rect(x0, y0, s, s);
+			L.marks++;
 		},
 		reg(x: number, y: number, r = 7) {
 			mk('circle', { cx: x, cy: y, r, class: 'g-reg' });
-			mk('path', { d: `M${x - r - 4} ${crisp(y)}H${x + r + 4}M${crisp(x)} ${y - r - 4}V${y + r + 4}`, class: 'g-reg' });
+			const c = new Path2D();
+			c.moveTo(x + r, y);
+			c.arc(x, y, r, 0, Math.PI * 2);
+			lit(c);
+			path(`M${x - r - 4} ${crisp(y)}H${x + r + 4}M${crisp(x)} ${y - r - 4}V${y + r + 4}`, 'g-reg');
 		},
-		label(x: number, y: number, text: string, anchor: 'start' | 'middle' | 'end' = 'start', rotate = 0) {
-			const t = mk('text', { x, y, class: 'g-label', 'text-anchor': anchor, ...(rotate ? { transform: `rotate(${rotate} ${x} ${y})` } : {}) });
+		label(x: number, y: number, text: string, anchor: 'start' | 'middle' | 'end' = 'start', rotate = 0, o: Opts = {}) {
+			const t = mk('text', { x, y, class: 'g-label', 'text-anchor': anchor, ...(rotate ? { transform: `rotate(${rotate} ${x} ${y})` } : {}) }, o);
 			t.textContent = text;
+			L.labels.push({ text, x, y, align: anchor === 'middle' ? 'center' : anchor === 'end' ? 'right' : 'left', rotate });
 		},
 		/** Crop ticks at a corner: dx, dy point away from the sheet. */
 		ticks(x: number, y: number, dx: number, dy: number, gap = 7, len = 15) {
-			mk('path', {
-				d: `M${x + dx * gap} ${crisp(y)}H${x + dx * (gap + len)}M${crisp(x)} ${y + dy * gap}V${y + dy * (gap + len)}`,
-				class: 'g-tick',
-			});
+			path(`M${x + dx * gap} ${crisp(y)}H${x + dx * (gap + len)}M${crisp(x)} ${y + dy * gap}V${y + dy * (gap + len)}`, 'g-tick');
 		},
 		/** A dimension along x, with end ticks and the measure in the middle. */
 		dim(x1: number, x2: number, y: number, text: string) {
 			const mid = (x1 + x2) / 2;
 			const half = text.length * 3.1 + 8;
-			line(x1, y, mid - half, y, 'g g-dim', { shine: false });
-			line(mid + half, y, x2, y, 'g g-dim', { shine: false });
-			L.guides.push(guide([[x1, crisp(y)], [x2, crisp(y)]]));
-			mk('path', { d: `M${crisp(x1)} ${y - 4}V${y + 4}M${crisp(x2)} ${y - 4}V${y + 4}`, class: 'g-tick' });
+			line(x1, y, mid - half, y, 'g g-dim');
+			line(mid + half, y, x2, y, 'g g-dim');
+			path(`M${crisp(x1)} ${y - 4}V${y + 4}M${crisp(x2)} ${y - 4}V${y + 4}`, 'g-tick');
 			this.label(mid, y + 3.5, text, 'middle');
 		},
 		/** A dimension along y. */
 		vdim(x: number, y1: number, y2: number, text: string) {
 			const mid = (y1 + y2) / 2;
 			const half = text.length * 3.1 + 8;
-			line(x, y1, x, mid - half, 'g g-dim', { shine: false });
-			line(x, mid + half, x, y2, 'g g-dim', { shine: false });
-			L.guides.push(guide([[crisp(x), y1], [crisp(x), y2]]));
-			mk('path', { d: `M${x - 4} ${crisp(y1)}H${x + 4}M${x - 4} ${crisp(y2)}H${x + 4}`, class: 'g-tick' });
+			line(x, y1, x, mid - half, 'g g-dim');
+			line(x, mid + half, x, y2, 'g g-dim');
+			path(`M${x - 4} ${crisp(y1)}H${x + 4}M${x - 4} ${crisp(y2)}H${x + 4}`, 'g-tick');
 			this.label(x + 3.5, mid, text, 'middle', -90);
+		},
+		/**
+		 * A big word's outline, for the light: each letter where the page set it
+		 * (so kerning and tracking come along), measured with its carrier's
+		 * transform taken off. Letters inside an <i> (separators) are left out.
+		 */
+		word(el: HTMLElement, carrier: HTMLElement) {
+			const cs = getComputedStyle(el);
+			if (cs.display === 'none') return;
+			const m = metrics(cs);
+			const lr = L.el.getBoundingClientRect();
+			// The layer's coordinates start inside its border, as its SVG's do.
+			const ox = lr.left + L.el.clientLeft;
+			const oy = lr.top + L.el.clientTop;
+			const rest = shift(carrier);
+			const glyphs: Word['glyphs'] = [];
+			const range = document.createRange();
+			const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+			for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+				if (n.parentElement?.closest('i')) continue;
+				const text = n.data;
+				for (let i = 0; i < text.length; i++) {
+					const ch = text[i];
+					if (/\s/.test(ch)) continue;
+					range.setStart(n, i);
+					range.setEnd(n, i + 1);
+					const r = range.getBoundingClientRect();
+					if (!r.width) continue;
+					glyphs.push({ ch, x: r.left - ox - rest[0], y: r.top - oy - rest[1] + m.asc });
+				}
+			}
+			if (!glyphs.length) return;
+			L.words.push({ carrier, font: fontOf(cs), size: parseFloat(cs.fontSize), glyphs });
+			L.marks++;
+		},
+		screen(s: Screen) {
+			L.screens.push(s);
+			L.marks++;
 		},
 	};
 }
@@ -414,31 +457,30 @@ function sheet(L: Layer, p: Pen, trim: Box, outer: Box, r: [number, number] | nu
 	}
 }
 
-function plateSheet(L: Layer, p: Pen, plate: HTMLElement, r: [number, number] | null, extra: Partial<SheetOpts> = {}) {
-	const sheets = [...plate.querySelectorAll<HTMLElement>('.sheet')].filter((s) => s.offsetParent !== null);
+/** The sheets of an example as shown: their trim, their size, a spread's fold. */
+function sheetsOf(L: Layer, p: Pen, root: HTMLElement, r: [number, number] | null, extra: Partial<SheetOpts> = {}) {
+	const sheets = [...root.querySelectorAll<HTMLElement>('.sheet')].filter((s) => s.offsetParent !== null);
 	if (!sheets.length) return;
 	const outer = union(sheets.map((s) => offsetBox(s, L.el)));
 	const t = sheets.length === 1 ? sheets[0].querySelector<HTMLElement>('[data-trim]') : null;
 	const trim = t ? offsetBox(t, L.el) : outer;
-	const stage = plate.querySelector<HTMLElement>('[data-stage]');
-	const kind = [...plate.classList].find((c) => c.startsWith('plate--') && c !== 'plate--flip')?.slice(7);
-	sheet(L, p, trim, outer, r, {
-		head: plate.querySelector('.plate__head'),
-		caption: plate.querySelector('.plate__caption'),
-		dims: stage?.dataset.dims,
-		flip: plate.classList.contains('plate--flip'),
-		dimAbove: kind === 'cover' ? 54 : 20,
-		...extra,
-	});
+	const stage = root.querySelector<HTMLElement>('[data-stage]');
+	sheet(L, p, trim, outer, r, { dims: stage?.dataset.dims, dimAbove: root.dataset.kind === 'cover' ? 54 : 20, ...extra });
 	// The fold of a spread, marked above and below.
 	if (sheets.length === 2) {
 		const g = offsetBox(sheets[1], L.el).x;
-		p.line(g, outer.y - 26, g, outer.y - 8, 'g g-dash', { shine: false });
-		p.line(g, outer.y2 + 8, g, outer.y2 + 26, 'g g-dash', { shine: false });
+		p.line(g, outer.y - 26, g, outer.y - 8, 'g g-dash');
+		p.line(g, outer.y2 + 8, g, outer.y2 + 26, 'g g-dash');
 	}
 }
 
 const builders: Record<string, (L: Layer, p: Pen) => void> = {
+	/**
+	 * The glyph's construction, run out to the edges of the sheet and drawn
+	 * in order as the page arrives: across at its cap height and the foot of
+	 * its bowl, down its stems, then the bowl's centre lines, its rings, the
+	 * cursor's axis and the points they pin.
+	 */
 	hero(L, p) {
 		const r = rails();
 		if (r) {
@@ -446,60 +488,80 @@ const builders: Record<string, (L: Layer, p: Pen) => void> = {
 			p.line(r[0], L.height - 18, r[0], L.height, 'g g-rail', { key: 'rail-l' });
 			p.line(r[1], L.height - 18, r[1], L.height, 'g g-rail', { key: 'rail-r' });
 		}
-		// The glyph's construction (its own SVG draws it): light runs along it too.
+		const screen = L.el.querySelector<HTMLElement>('.hero__screen');
+		if (screen) {
+			const b = offsetBox(screen, L.el);
+			p.screen({ x: b.x, y: b.y, w: b.w, h: b.h, pitch: 13, r: 1, alpha: 0.85, fade: [0.72, 0.44, 0.7, 0.7, 0.1, 0.72] });
+		}
 		const glyph = L.el.querySelector<HTMLElement>('[data-glyph]');
 		if (!glyph) return;
 		const b = offsetBox(glyph, L.el);
 		const k = b.w / 100;
-		const T = (x: number, y: number): Pt => [b.x + x * k, b.y + y * k];
-		for (const ln of glyph.querySelectorAll<SVGLineElement>('.hero__construct line')) {
-			const a = T(+ln.getAttribute('x1')!, +ln.getAttribute('y1')!);
-			const c = T(+ln.getAttribute('x2')!, +ln.getAttribute('y2')!);
-			a[0] = Math.max(0, a[0]);
-			c[0] = Math.min(L.width, c[0]);
-			c[1] = Math.min(L.height, c[1]);
-			p.ghost([a, c]);
-		}
-		for (const c of glyph.querySelectorAll<SVGCircleElement>('.hero__construct circle')) {
-			const [cx, cy] = T(+c.getAttribute('cx')!, +c.getAttribute('cy')!);
-			p.ghost(circlePts(cx, cy, +c.getAttribute('r')! * k));
-		}
+		const X = (u: number) => b.x + u * k;
+		const Y = (v: number) => b.y + v * k;
+		const W = L.width;
+		const H = L.height;
+		// Down from the top crop marks (the header sits above them).
+		const T = 84;
+		const c = 'g g-hero';
+		p.line(0, Y(14), W, Y(14), c, { seq: 80, dur: 1300 });
+		p.line(W, Y(86), 0, Y(86), c, { seq: 260, dur: 1300 });
+		p.line(X(22.5), T, X(22.5), H, c, { seq: 440, dur: 1100 });
+		p.line(X(64.5), T, X(64.5), H, c, { seq: 580, dur: 1100 });
+		p.line(0, Y(58), W, Y(58), `${c} g-dash`, { seq: 760, dur: 900 });
+		p.line(X(43.5), T, X(43.5), H, `${c} g-dash`, { seq: 860, dur: 900 });
+		p.circle(X(43.5), Y(58), 28 * k, `${c} g-ring`, { seq: 980, dur: 1200 });
+		p.circle(X(43.5), Y(58), 14 * k, `${c} g-ring`, { seq: 1100, dur: 1100 });
+		p.circle(X(43.5), Y(58), 21 * k, `${c} g-ring g-dash`, { seq: 1220, dur: 900 });
+		p.line(X(43.5), Y(58), X(43.5 + 21 * Math.SQRT1_2), Y(58 + 21 * Math.SQRT1_2), c, { seq: 1300, dur: 600 });
+		// The cursor: its axis and its square, a beat after the rest.
+		p.line(X(89.5), Y(2), X(89.5), Y(40), `${c} g-dash`, { seq: 1400, dur: 700 });
+		const pins: Pt[] = [
+			[22.5, 14],
+			[22.5, 58],
+			[64.5, 58],
+			[64.5, 21],
+			[78.5, 21],
+			[43.5, 86],
+		];
+		pins.forEach(([u, v], i) => p.node(X(u), Y(v), 5, { seq: 1500 + i * 70, dur: 400 }));
+		p.path(`M${X(43.5) - 6} ${crisp(Y(58))}H${X(43.5) + 6}M${crisp(X(43.5))} ${Y(58) - 6}V${Y(58) + 6}`, 'g g-hero', { seq: 1560, dur: 400 });
 	},
 	marquee(L, p) {
 		const r = railsOf(L, p);
 		edge(L, p, r);
+		const track = L.el.querySelector<HTMLElement>('.marquee__row--a .marquee__track');
+		if (track) for (const s of track.querySelectorAll<HTMLElement>('span')) p.word(s, track);
 	},
-	intro(L, p) {
+	examples(L, p) {
 		const r = railsOf(L, p);
 		for (const h of L.el.querySelectorAll<HTMLElement>('[data-baselines]')) headline(L, p, h, r);
-	},
-	plate(L, p) {
-		const r = railsOf(L, p);
-		edge(L, p, r);
-		plateSheet(L, p, L.el, r);
-		// The title's baseline, from the rail to just past the title.
-		const t = L.el.querySelector<HTMLElement>('.plate__title');
-		if (t) {
-			const ls = lines(t, L.el);
-			const last = ls[ls.length - 1];
-			if (last) {
-				p.line(r ? r[0] : 0, last.y, last.x1 + 28, last.y, 'g g-base');
-				p.node(last.x1 + 28, last.y);
+		// The shelf the thumbnails stand on, the chosen one pinned.
+		const picks = [...L.el.querySelectorAll<HTMLElement>('.ex__pick')];
+		const thumbs = picks.map((pk) => pk.querySelector<HTMLElement>('.ex__thumb')).filter((t): t is HTMLElement => !!t && t.offsetParent !== null);
+		if (thumbs.length) {
+			const bs = thumbs.map((t) => offsetBox(t, L.el));
+			const y = Math.max(...bs.map((b) => b.y2));
+			p.line(r ? r[0] : 0, y, r ? r[1] : L.width, y, 'g g-base');
+			const on = picks.findIndex((pk) => pk.getAttribute('aria-selected') === 'true');
+			if (on >= 0 && bs[on]) {
+				p.node(bs[on].x, y);
+				p.node(bs[on].x2, y);
 			}
 		}
+		const item = L.el.querySelector<HTMLElement>('.ex__item:not([hidden])');
+		if (item) sheetsOf(L, p, item, r, { head: item.querySelector('.ex__head'), caption: item.querySelector('.ex__caption') });
+		const word = L.el.querySelector<HTMLElement>('[data-giant]');
+		if (word) p.word(word, word);
 	},
-	duo(L, p) {
+	build(L, p) {
 		const r = railsOf(L, p);
 		edge(L, p, r);
-		const plates = [...L.el.querySelectorAll<HTMLElement>('.plate')];
-		plates.forEach((pl, i) => {
-			const col = offsetBox(pl, L.el);
-			plateSheet(L, p, pl, r, {
-				from: i === 0 && r ? r[0] : col.x - 16,
-				to: i === plates.length - 1 && r ? r[1] : col.x2 + 16,
-				flip: i === 0,
-			});
-		});
+		for (const h of L.el.querySelectorAll<HTMLElement>('[data-baselines]')) headline(L, p, h, r);
+		const stage = L.el.querySelector<HTMLElement>('[data-build-stage]');
+		if (stage) sheetsOf(L, p, stage, r, { head: L.el.querySelector('.build__head'), caption: L.el.querySelector('.build__steps') });
+		const word = L.el.querySelector<HTMLElement>('[data-giant]');
+		if (word) p.word(word, word);
 	},
 	aldus(L, p) {
 		const r = railsOf(L, p);
@@ -557,10 +619,11 @@ const builders: Record<string, (L: Layer, p: Pen) => void> = {
 		const caps = L.el.querySelector<HTMLElement>('[data-caps]');
 		if (caps) {
 			const c = offsetBox(caps, L.el);
-			const x0 = c.x + parseFloat(getComputedStyle(caps).paddingLeft);
+			const cs = getComputedStyle(caps);
+			const x0 = c.x + parseFloat(cs.paddingLeft);
 			p.ghost([
 				[x0, c.y + 0.5],
-				[c.x2 - parseFloat(getComputedStyle(caps).paddingRight), c.y + 0.5],
+				[c.x2 - parseFloat(cs.paddingRight), c.y + 0.5],
 			]);
 			if (r) p.line(r[0], c.y, x0, c.y, 'g g-dash');
 		}
@@ -642,12 +705,10 @@ const builders: Record<string, (L: Layer, p: Pen) => void> = {
 			const ls = lines(word, L.el);
 			const l = ls[0];
 			if (l) {
-				const x0 = 0;
-				const x1 = L.width;
 				const lab = r ? r[1] - 8 : L.width - 12;
-				p.line(x0, l.y - l.up, x1, l.y - l.up, 'g g-dash');
-				p.line(x0, l.y - l.xh, x1, l.y - l.xh, 'g g-accent');
-				p.line(x0, l.y, x1, l.y, 'g g-base');
+				p.line(0, l.y - l.up, L.width, l.y - l.up, 'g g-dash');
+				p.line(0, l.y - l.xh, L.width, l.y - l.xh, 'g g-accent');
+				p.line(0, l.y, L.width, l.y, 'g g-base');
 				p.label(lab, l.y - l.up - 6, 'ascender', 'end');
 				p.label(lab, l.y - l.xh - 6, `x-height ${(l.xh / parseFloat(getComputedStyle(word).fontSize)).toFixed(2)} em`, 'end');
 			}
@@ -655,79 +716,120 @@ const builders: Record<string, (L: Layer, p: Pen) => void> = {
 	},
 };
 
-// ------------------------------------------------------------------ colour
+// ------------------------------------------------------------------ the light
 
-const LIGHT = ['#00a3e0', '#2f45ff', '#7a3cff', '#e5007d', '#ff6a00'];
-const DARK = ['#3ad6ff', '#7d8bff', '#b98cff', '#ff4fb0', '#ffa24d'];
-const rgb = (h: string) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
-const RAMPS = { light: LIGHT.map(rgb), dark: DARK.map(rgb) };
+/** The light's radius, CSS px, and no more than this share of the screen's width. */
+const RADIUS = 280;
+const RADIUS_OF_WIDTH = 0.3;
+/** Where the light has wholly fallen off, as a share of its radius. */
+const REACH = 0.84;
+/** The core's radius, as a share of the light's. */
+const CORE = 180 / 330;
+/** One turn of the light's colours, seconds. */
+const TURN_S = 7.5;
+/** How long after the pointer last moved the light goes out. */
+const REST_MS = 5000;
+/** The inks round the light: cyan, cobalt, magenta, yellow; deeper on paper so hairlines show them. */
+const INKS = {
+	light: ['#0099d6', '#2f45ff', '#e0007a', '#e8a900'],
+	dark: ['#45dcff', '#8e9bff', '#ff5cbc', '#ffe04a'],
+};
 
-/** The ink at a fraction of the page's height. */
-function ink(f: number, dark: boolean) {
-	const ramp = dark ? RAMPS.dark : RAMPS.light;
-	const x = Math.max(0, Math.min(0.9999, f)) * (ramp.length - 1);
-	const i = Math.floor(x);
-	const u = x - i;
-	const a = ramp[i];
-	const b = ramp[i + 1];
-	return `rgb(${Math.round(a[0] + (b[0] - a[0]) * u)} ${Math.round(a[1] + (b[1] - a[1]) * u)} ${Math.round(a[2] + (b[2] - a[2]) * u)})`;
-}
+const TAU = Math.PI * 2;
+const damp = (cur: number, to: number, rate: number, dt: number) => cur + (to - cur) * (1 - Math.exp(-rate * dt));
 
 // ------------------------------------------------------------------ the layer
 
 export interface Guides {
 	refresh(el?: Element | null): void;
-	pulse(el: Element | null, key: string): void;
+	/** Draws a named line again, once: a connection being made. */
+	trace(el: Element | null, key: string): void;
 }
 
 export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 	const layers: Layer[] = [];
-	const pulses: Pulse[] = [];
 	const fine = matchMedia('(hover: hover) and (pointer: fine)').matches;
-	let raf = 0;
-	let last = 0;
-	let uid = 0;
+	const lit = fine && !reduced && !matchMedia('(forced-colors: active)').matches;
+	const hdr = matchMedia('(dynamic-range: high)');
+	const asked = new URLSearchParams(location.search).has('hdr');
 
 	for (const el of document.querySelectorAll<HTMLElement>('[data-guides]')) {
 		const svg = document.createElementNS(NS, 'svg');
 		svg.setAttribute('class', 'guides');
 		svg.setAttribute('aria-hidden', 'true');
-		const defs = document.createElementNS(NS, 'defs');
 		const base = document.createElementNS(NS, 'g');
-		const fx = document.createElementNS(NS, 'g');
-		fx.setAttribute('class', 'guides__fx');
-		svg.append(defs, base, fx);
+		svg.append(base);
 		// Behind everything the section holds, above its own background.
 		el.prepend(svg);
 		el.classList.add('has-guides');
-		layers.push({ el, kind: el.dataset.guides || '', svg, defs, base, fx, guides: [], free: [], top: 0, width: 0, height: 0, visible: false, drawn: reduced, uid: `gl${uid++}` });
+		layers.push({
+			el,
+			kind: el.dataset.guides || '',
+			svg,
+			base,
+			width: 0,
+			height: 0,
+			visible: false,
+			drawn: reduced,
+			drawnAt: 0,
+			readyAt: 0,
+			strokes: new Path2D(),
+			dashes: [],
+			nodes: new Path2D(),
+			labels: [],
+			words: [],
+			screens: [],
+			marks: 0,
+			keyed: new Map(),
+			light: null,
+		});
 	}
 
-	function build(L: Layer) {
-		for (const q of pulses.filter((q) => q.layer === L)) kill(q);
+	function build(L: Layer, fade = false) {
 		L.base.replaceChildren();
-		L.guides = [];
+		L.strokes = new Path2D();
+		L.dashes = [];
+		L.nodes = new Path2D();
+		L.labels = [];
+		L.words = [];
+		L.screens = [];
+		L.marks = 0;
+		L.keyed = new Map();
 		L.width = L.el.clientWidth;
 		L.height = L.el.clientHeight;
-		L.top = L.el.getBoundingClientRect().top + window.scrollY;
 		const p = pen(L);
 		try {
 			builders[L.kind]?.(L, p);
 		} catch (err) {
 			console.warn('guides:', L.kind, err);
 		}
+		const now = performance.now();
 		if (!L.drawn) L.base.classList.add('is-pending');
 		if (L.visible && !L.drawn) drawIn(L);
+		// Drawn again while still drawing in (the page settling as it loads): carry on from where it was.
+		else if (L.drawn && !reduced && now < L.readyAt + 400) drawIn(L, now - L.drawnAt);
+		else if (fade && !reduced) L.base.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 420, easing: 'ease-out' });
+		kick();
 	}
 
-	function drawIn(L: Layer) {
+	/** Draws a layer's lines in, in their order; `elapsed` ms into it when it was already under way. */
+	function drawIn(L: Layer, elapsed = 0) {
 		L.drawn = true;
-		const paths = [...L.base.querySelectorAll<SVGGeometryElement>('[pathLength]')];
-		const rest = [...L.base.children].filter((e) => !e.hasAttribute('pathLength'));
-		paths.forEach((e, i) =>
-			e.animate([{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], { duration: 1400, delay: Math.min(i * 40, 700), easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' }),
-		);
-		rest.forEach((e, i) => e.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 700, delay: 300 + Math.min(i * 25, 600), fill: 'backwards' }));
+		L.drawnAt = performance.now() - elapsed;
+		let i = 0;
+		let j = 0;
+		let end = 0;
+		for (const e of L.base.children as HTMLCollectionOf<SVGElement>) {
+			const draws = e.hasAttribute('pathLength');
+			const seq = e.dataset.seq;
+			const delay = seq != null ? +seq : draws ? Math.min(i++ * 40, 700) : 300 + Math.min(j++ * 25, 600);
+			const duration = e.dataset.dur ? +e.dataset.dur : draws ? 1400 : 700;
+			end = Math.max(end, delay + duration);
+			if (delay + duration <= elapsed) continue;
+			if (draws) e.animate([{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], { duration, delay: delay - elapsed, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'backwards' });
+			else e.animate([{ opacity: 0 }, { opacity: 1 }], { duration, delay: delay - elapsed, fill: 'backwards' });
+		}
+		L.readyAt = L.drawnAt + end * 0.85;
 		L.base.classList.remove('is-pending');
 	}
 
@@ -735,198 +837,268 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 		for (const L of layers) build(L);
 	}
 
-	// ---------------------------------------------------------------- pulses
+	// ---------------------------------------------------------------- the light
 
-	function sprite(L: Layer): Sprite {
-		const s = L.free.pop();
-		if (s) {
-			s.glow.style.display = s.core.style.display = '';
-			return s;
-		}
-		const id = `${L.uid}-${uid++}`;
-		const grad = document.createElementNS(NS, 'linearGradient');
-		grad.id = id;
-		grad.setAttribute('gradientUnits', 'userSpaceOnUse');
-		const stops = [0, 1, 2].map(() => {
-			const st = document.createElementNS(NS, 'stop');
-			grad.append(st);
-			return st;
-		});
-		L.defs.append(grad);
-		const glow = document.createElementNS(NS, 'path');
-		glow.setAttribute('class', 'g-glow');
-		glow.setAttribute('stroke', `url(#${id})`);
-		const core = document.createElementNS(NS, 'path');
-		core.setAttribute('class', 'g-core');
-		core.setAttribute('stroke', `url(#${id})`);
-		L.fx.append(glow, core);
-		return { grad, stops, glow, core };
+	let raf = 0;
+	let last = 0;
+	let turn = 0;
+	let lx = 0;
+	let ly = 0;
+	let la = 0;
+	let px = -1e5;
+	let py = -1e5;
+	let movedAt = -1e9;
+	let dpr = Math.min(2, window.devicePixelRatio || 1);
+	let labelFont = '';
+
+	function kick() {
+		if (lit && !raf) raf = requestAnimationFrame(step);
 	}
 
-	function kill(q: Pulse) {
-		const i = pulses.indexOf(q);
-		if (i >= 0) pulses.splice(i, 1);
-		if (q.sprite) {
-			q.sprite.glow.style.display = q.sprite.core.style.display = 'none';
-			q.layer.free.push(q.sprite);
-			q.sprite = undefined;
+	function step(now: number) {
+		raf = 0;
+		const dt = last ? Math.min(0.05, (now - last) / 1000) : 1 / 60;
+		last = now;
+		// In the screen's coordinates: the light stays with the pointer while the page scrolls under it.
+		const tx = px;
+		const ty = py;
+		const ta = px > -1e4 && now - movedAt < REST_MS && !document.hidden ? 1 : 0;
+		// A light that was out comes up where it is wanted, rather than sliding in from where it last was.
+		if (la < 0.01 && ta) {
+			lx = tx;
+			ly = ty;
 		}
-		if (q.g.touch === q) q.g.touch = undefined;
+		lx = damp(lx, tx, 3.2, dt);
+		ly = damp(ly, ty, 3.2, dt);
+		la = Math.abs(la - ta) < 0.004 ? ta : damp(la, ta, ta > la ? 2.6 : px > -1e4 ? 1.4 : 5, dt);
+		if (la > 0.003) turn = (turn + (TAU / TURN_S) * dt) % TAU;
+		const dark = document.documentElement.dataset.theme === 'dark';
+		const r = Math.min(RADIUS, document.documentElement.clientWidth * RADIUS_OF_WIDTH);
+		// Everything read from the page is read first, before this frame writes to it.
+		const boxes = la > 0.003 || layers.some((L) => L.light?.on) ? layers.map((L) => L.el.getBoundingClientRect()) : null;
+		if (boxes) layers.forEach((L, i) => paint(L, boxes[i], r, dark, now));
+		// On while the light is up (its colours turn) or on its way up or out; then nothing.
+		if (ta > 0 || la !== ta) raf = requestAnimationFrame(step);
+		else last = 0;
 	}
 
-	function spawn(q: Omit<Pulse, 'sprite' | 'age' | 'handed'> & { age?: number }) {
-		const full: Pulse = { ...q, age: q.age ?? 0, handed: false };
-		pulses.push(full);
-		if (pulses.length > 90) kill(pulses[0]);
-		if (!raf) {
-			last = 0;
-			raf = requestAnimationFrame(frame);
+	function makeLight(L: Layer): Light {
+		const canvas = document.createElement('canvas');
+		canvas.className = 'guides__light';
+		canvas.setAttribute('aria-hidden', 'true');
+		L.el.append(canvas);
+		const ctx = canvas.getContext('2d')!;
+		const lt: Light = { canvas, ctx, hot: null, side: 0, dpr: 0, at: '', on: true, tiles: new Map() };
+		if (hdr.matches || asked) {
+			lt.hot = new Hot(L.el, kick);
 		}
-		return full;
+		return lt;
 	}
 
-	function render(q: Pulse, dark: boolean) {
-		const g = q.g;
-		const head = q.still ? q.s + q.len / 2 : q.s;
-		const tail = q.still ? q.s - q.len / 2 : q.s - q.dir * q.len;
-		const a = Math.max(0, Math.min(g.total, tail));
-		const b = Math.max(0, Math.min(g.total, head));
-		const fade = Math.max(0, 1 - q.age / q.life);
-		if (Math.abs(b - a) < 1 || fade <= 0) {
-			if (q.sprite) {
-				q.sprite.glow.style.display = q.sprite.core.style.display = 'none';
-				q.layer.free.push(q.sprite);
-				q.sprite = undefined;
-			}
+	function off(lt: Light) {
+		lt.on = false;
+		lt.canvas.hidden = true;
+		lt.hot?.draw(null);
+		lt.hot?.hide();
+	}
+
+	/** The dots of a screen, one tile at device resolution. */
+	function tile(lt: Light, pitch: number, r: number) {
+		const key = `${pitch}/${r}/${dpr}`;
+		let pat = lt.tiles.get(key);
+		if (!pat) {
+			const n = Math.max(4, Math.round(pitch * dpr));
+			const t = document.createElement('canvas');
+			t.width = t.height = n;
+			const tc = t.getContext('2d')!;
+			tc.fillStyle = '#fff';
+			tc.beginPath();
+			tc.arc(n / 2, n / 2, (r * n) / pitch, 0, TAU);
+			tc.fill();
+			pat = lt.ctx.createPattern(t, 'repeat')!;
+			lt.tiles.set(key, pat);
+		}
+		return pat;
+	}
+
+	function paint(L: Layer, rect: DOMRect, r: number, dark: boolean, now: number) {
+		const reach = r * REACH;
+		// The light in the layer's coordinates, which start inside its border.
+		const x = lx - rect.left - L.el.clientLeft;
+		const y = ly - rect.top - L.el.clientTop;
+		const ready = Math.min(1, Math.max(0, (now - L.readyAt) / 500));
+		const a = la * ready;
+		const on = a > 0.003 && L.marks > 0 && rect.bottom > 0 && rect.top < window.innerHeight && y > -reach && y < L.height + reach;
+		if (!on) {
+			if (L.light?.on) off(L.light);
 			return;
 		}
-		if (!q.sprite) q.sprite = sprite(q.layer);
-		const s = q.sprite;
-		const pt = at(g, b).p;
-		const docY = q.layer.top + pt[1];
-		const color = ink(docY / document.documentElement.scrollHeight, dark);
-		const vy = (docY - window.scrollY) / window.innerHeight;
-		const centre = 0.55 + 0.45 * Math.cos(Math.max(-1, Math.min(1, vy - 0.5)) * Math.PI);
-		const alpha = Math.min(1, q.amp * fade * centre * (q.still ? 0.8 : 1));
-		const pa = at(g, a).p;
-		s.grad.setAttribute('x1', pa[0].toFixed(1));
-		s.grad.setAttribute('y1', pa[1].toFixed(1));
-		s.grad.setAttribute('x2', pt[0].toFixed(1));
-		s.grad.setAttribute('y2', pt[1].toFixed(1));
-		const offs = q.still ? [0, 0.5, 1] : [0, 0.62, 1];
-		const ops = q.still ? [0, alpha, 0] : [0, alpha * 0.55, alpha];
-		s.stops.forEach((st, i) => {
-			st.setAttribute('offset', String(offs[i]));
-			st.setAttribute('stop-color', color);
-			st.setAttribute('stop-opacity', ops[i].toFixed(3));
-		});
-		const d = span(g, a, b);
-		s.glow.setAttribute('d', d);
-		s.core.setAttribute('d', d);
-	}
-
-	function frame(now: number) {
-		raf = 0;
-		const dt = Math.min(0.05, last ? (now - last) / 1000 : 0.016);
-		last = now;
-		const dark = document.documentElement.dataset.theme === 'dark';
-		for (const q of [...pulses]) {
-			q.age += dt;
-			if (!q.still) {
-				q.s += q.dir * q.speed * dt;
-				q.speed *= Math.exp(-0.9 * dt);
-				// A rail's light goes on into the next section's rail.
-				if (q.g.key && !q.handed && (q.dir > 0 ? q.s > q.g.total : q.s < 0)) {
-					q.handed = true;
-					const i = layers.indexOf(q.layer);
-					const next = layers[i + q.dir];
-					const g2 = next?.guides.find((g) => g.key === q.g.key);
-					if (next && g2) {
-						spawn({ layer: next, g: g2, s: q.dir > 0 ? q.s - q.g.total : g2.total + q.s, dir: q.dir, speed: q.speed, len: q.len, life: q.life, amp: q.amp * 0.92, still: false, age: q.age });
-					}
-				}
-			}
-			const gone = q.age >= q.life || (!q.still && (q.dir > 0 ? q.s - q.len > q.g.total : q.s + q.len < 0));
-			if (gone) kill(q);
-			else render(q, dark);
+		const lt = (L.light ??= makeLight(L));
+		const side = Math.ceil(2 * reach + 4);
+		if (lt.side !== side || lt.dpr !== dpr) {
+			lt.side = side;
+			lt.dpr = dpr;
+			const n = Math.ceil(side * dpr);
+			lt.canvas.width = lt.canvas.height = n;
+			lt.canvas.style.width = lt.canvas.style.height = `${side}px`;
+			lt.hot?.resize(n, side);
+			lt.tiles.clear();
+			lt.at = '';
 		}
-		if (pulses.length) raf = requestAnimationFrame(frame);
-	}
-
-	// ---------------------------------------------------------------- pointer
-
-	const ptr = { cx: -1e4, cy: -1e4, x: -1e4, y: -1e4, vx: 0, vy: 0, t: 0, on: false };
-	const R = 64;
-
-	function sample() {
-		if (!ptr.on) return;
-		const now = performance.now();
-		const x = ptr.cx + window.scrollX;
-		const y = ptr.cy + window.scrollY;
-		const dt = Math.max(8, now - ptr.t) / 1000;
-		if (ptr.t && dt < 0.25) {
-			ptr.vx += ((x - ptr.x) / dt - ptr.vx) * 0.5;
-			ptr.vy += ((y - ptr.y) / dt - ptr.vy) * 0.5;
-		} else {
-			ptr.vx = ptr.vy = 0;
+		// Whole device pixels, so the lines it draws lie on the page's own.
+		const bx = Math.round((x - side / 2) * dpr) / dpr;
+		const by = Math.round((y - side / 2) * dpr) / dpr;
+		const at = `${bx}px, ${by}px`;
+		if (at !== lt.at) {
+			lt.at = at;
+			lt.canvas.style.transform = `translate(${at})`;
+			lt.hot?.place(at);
 		}
-		ptr.x = x;
-		ptr.y = y;
-		ptr.t = now;
-		probe(now);
-	}
+		if (!lt.on) {
+			lt.on = true;
+			lt.canvas.hidden = false;
+		}
+		const c = lt.ctx;
+		c.setTransform(1, 0, 0, 1, 0, 0);
+		c.globalCompositeOperation = 'source-over';
+		c.globalAlpha = 1;
+		c.clearRect(0, 0, lt.canvas.width, lt.canvas.height);
+		c.setTransform(dpr, 0, 0, dpr, -bx * dpr, -by * dpr);
+		const x0 = bx;
+		const y0 = by;
+		const x1 = bx + side;
+		const y1 = by + side;
 
-	function probe(now: number) {
-		const speed = Math.hypot(ptr.vx, ptr.vy);
-		for (const L of layers) {
-			if (!L.visible) continue;
-			const lx = ptr.x;
-			const ly = ptr.y - L.top;
-			if (ly < -R || ly > L.height + R) continue;
-			for (const g of L.guides) {
-				const n = nearest(g, lx, ly);
-				if (n.d > R) continue;
-				const prox = 1 - n.d / R;
-				// A glow under the pointer that slides along with it.
-				if (g.touch) {
-					g.touch.s = n.s;
-					g.touch.age = 0;
-					g.touch.amp = Math.max(g.touch.amp * 0.6, prox * 0.55);
-				} else {
-					g.touch = spawn({ layer: L, g, s: n.s, dir: 1, speed: 0, len: 90, life: 0.45, amp: prox * 0.55, still: true });
-				}
-				if (speed < 80 || now - g.last < 110) continue;
-				g.last = now;
-				const t = at(g, n.s).t;
-				const along = ptr.vx * t[0] + ptr.vy * t[1];
-				const dir: 1 | -1 = Math.abs(along) > speed * 0.3 ? (along > 0 ? 1 : -1) : Math.random() < 0.5 ? -1 : 1;
-				const v = Math.min(2200, 260 + Math.abs(along) * 0.8 + speed * 0.3);
-				const amp = prox * Math.min(1, 0.45 + speed / 1800);
-				spawn({ layer: L, g, s: n.s, dir, speed: v, len: Math.min(360, 90 + speed * 0.14), life: 1.25 + Math.random() * 0.5, amp, still: false });
-				if (speed > 1300 && Math.random() < 0.55) {
-					spawn({ layer: L, g, s: n.s, dir: dir > 0 ? -1 : 1, speed: v * 0.6, len: 80 + speed * 0.06, life: 0.9, amp: amp * 0.6, still: false });
-				}
+		// The ground, in white. First the screens, faded as their CSS fades them
+		// (the fade takes everything drawn so far, so they come first).
+		for (const s of L.screens) {
+			if (s.x > x1 || s.x + s.w < x0 || s.y > y1 || s.y + s.h < y0) continue;
+			const pat = tile(lt, s.pitch, s.r);
+			const n = Math.max(4, Math.round(s.pitch * dpr));
+			pat.setTransform(new DOMMatrix().translate(s.x, s.y).scale(s.pitch / n));
+			c.globalAlpha = s.alpha;
+			c.fillStyle = pat;
+			c.fillRect(Math.max(x0, s.x), Math.max(y0, s.y), Math.min(x1, s.x + s.w) - Math.max(x0, s.x), Math.min(y1, s.y + s.h) - Math.max(y0, s.y));
+			c.globalAlpha = 1;
+			if (s.fade) {
+				const [fx, fy, rx, ry, from, to] = s.fade;
+				c.save();
+				c.globalCompositeOperation = 'destination-in';
+				c.translate(s.x + fx * s.w, s.y + fy * s.h);
+				c.scale(rx * s.w, ry * s.h);
+				const g = c.createRadialGradient(0, 0, 0, 0, 0, 1);
+				g.addColorStop(from, '#000');
+				g.addColorStop(to, 'rgba(0,0,0,0)');
+				c.fillStyle = g;
+				c.fillRect(-4, -4, 8, 8);
+				c.restore();
 			}
 		}
+		// The lines, a little heavier than the page's so their colour reads.
+		c.strokeStyle = '#fff';
+		c.fillStyle = '#fff';
+		c.lineWidth = 1.25;
+		c.stroke(L.strokes);
+		if (L.dashes.length) {
+			c.setLineDash([3, 5]);
+			for (const d of L.dashes) c.stroke(d);
+			c.setLineDash([]);
+		}
+		c.stroke(L.nodes);
+		if (L.labels.length) {
+			labelFont ||= fontOf(getComputedStyle(L.base.querySelector('.g-label') ?? L.el));
+			c.font = labelFont;
+			c.textBaseline = 'alphabetic';
+			for (const lb of L.labels) {
+				if (lb.x < x0 - 160 || lb.x > x1 + 160 || lb.y < y0 - 160 || lb.y > y1 + 160) continue;
+				c.textAlign = lb.align;
+				if (lb.rotate) {
+					c.save();
+					c.translate(lb.x, lb.y);
+					c.rotate((lb.rotate * Math.PI) / 180);
+					c.fillText(lb.text, 0, 0);
+					c.restore();
+				} else c.fillText(lb.text, lb.x, lb.y);
+			}
+		}
+		// The big words' outlines, each letter where the page has it now (a
+		// marquee's words share one carrier: its transform is read once a frame).
+		const moved = new Map<HTMLElement, Pt>();
+		for (const w of L.words) {
+			let at = moved.get(w.carrier);
+			if (!at) moved.set(w.carrier, (at = shift(w.carrier)));
+			const [ox, oy] = at;
+			c.font = w.font;
+			c.lineWidth = 1.25;
+			c.textAlign = 'left';
+			c.textBaseline = 'alphabetic';
+			for (const g of w.glyphs) {
+				const gx = g.x + ox;
+				const gy = g.y + oy;
+				if (gx < x0 - w.size || gx > x1 + w.size * 0.2 || gy < y0 - w.size * 0.4 || gy > y1 + w.size) continue;
+				c.strokeText(g.ch, gx, gy);
+			}
+		}
+		// The HDR core sees the same ground.
+		lt.hot?.mask(lt.canvas);
+
+		// Its colours, turning round the light...
+		const inks = dark ? INKS.dark : INKS.light;
+		c.globalCompositeOperation = 'source-in';
+		const cg = c.createConicGradient(turn, x, y);
+		inks.forEach((ink, i) => cg.addColorStop(i / inks.length, ink));
+		cg.addColorStop(1, inks[0]);
+		c.fillStyle = cg;
+		c.fillRect(x0 - 1, y0 - 1, side + 2, side + 2);
+		// ...full at the middle, then falling off slowly.
+		c.globalCompositeOperation = 'destination-in';
+		const f = c.createRadialGradient(x, y, 0, x, y, r);
+		f.addColorStop(0, `rgba(0,0,0,${a})`);
+		f.addColorStop(0.2, `rgba(0,0,0,${a})`);
+		f.addColorStop(0.42, `rgba(0,0,0,${0.78 * a})`);
+		f.addColorStop(0.64, `rgba(0,0,0,${0.34 * a})`);
+		f.addColorStop(REACH, 'rgba(0,0,0,0)');
+		c.fillStyle = f;
+		c.fillRect(x0 - 1, y0 - 1, side + 2, side + 2);
+		c.globalCompositeOperation = 'source-over';
+		lt.hot?.draw({ x: (x - bx) * dpr, y: (y - by) * dpr, r: r * CORE * dpr, a });
 	}
 
-	if (fine && !reduced) {
+	if (lit) {
 		window.addEventListener(
 			'pointermove',
 			(e) => {
 				if (e.pointerType === 'touch') return;
-				ptr.cx = e.clientX;
-				ptr.cy = e.clientY;
-				ptr.on = true;
-				sample();
+				px = e.clientX;
+				py = e.clientY;
+				movedAt = performance.now();
+				kick();
 			},
 			{ passive: true },
 		);
-		document.documentElement.addEventListener('pointerleave', () => {
-			ptr.on = false;
-			ptr.t = 0;
+		document.addEventListener('mouseout', (e) => {
+			if (e.relatedTarget) return;
+			px = py = -1e5;
+			kick();
 		});
-		window.addEventListener('scroll', sample, { passive: true });
+		// Scrolling moves the page under a resting pointer: the light stays with it.
+		window.addEventListener(
+			'scroll',
+			() => {
+				if (px < -1e4) return;
+				movedAt = performance.now();
+				kick();
+			},
+			{ passive: true },
+		);
+		hdr.addEventListener('change', () => {
+			for (const L of layers) {
+				L.light?.hot?.dispose();
+				L.light?.canvas.remove();
+				L.light = null;
+			}
+			kick();
+		});
 	}
 
 	// ---------------------------------------------------------------- upkeep
@@ -946,7 +1118,10 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 	let timer = 0;
 	const soon = () => {
 		clearTimeout(timer);
-		timer = window.setTimeout(buildAll, 140);
+		timer = window.setTimeout(() => {
+			dpr = Math.min(2, window.devicePixelRatio || 1);
+			buildAll();
+		}, 140);
 	};
 	let ready = false;
 	const sizes = new WeakMap<Element, string>();
@@ -974,14 +1149,27 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 	return {
 		refresh(el) {
 			const L = layers.find((l) => l.el === el);
-			if (L) build(L);
+			if (L) build(L, true);
 			else soon();
 		},
-		pulse(el, key) {
+		trace(el, key) {
 			const L = layers.find((l) => l.el === el);
-			const g = L?.guides.find((x) => x.key === key);
-			if (!L || !g || reduced) return;
-			spawn({ layer: L, g, s: 0, dir: 1, speed: Math.max(700, g.total * 1.6), len: Math.min(260, g.total * 0.45), life: 1.6, amp: 1, still: false });
+			if (!L || reduced) return;
+			for (const d of L.keyed.get(key) ?? []) {
+				const t = document.createElementNS(NS, 'path');
+				t.setAttribute('d', d);
+				t.setAttribute('class', 'g g-trace');
+				t.setAttribute('pathLength', '1');
+				L.base.append(t);
+				t.animate(
+					[
+						{ strokeDashoffset: 1, opacity: 1, offset: 0 },
+						{ strokeDashoffset: 0, opacity: 1, offset: 0.6 },
+						{ strokeDashoffset: 0, opacity: 0, offset: 1 },
+					],
+					{ duration: 1100, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+				).finished.then(() => t.remove(), () => t.remove());
+			}
 		},
 	};
 }

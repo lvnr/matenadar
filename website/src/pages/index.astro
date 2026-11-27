@@ -10,7 +10,8 @@ import path from 'node:path';
 import Landing from '../layouts/Landing.astro';
 import Mark from '../components/Mark.astro';
 import Name from '../components/Name.astro';
-import Plate, { type Example } from '../components/landing/Plate.astro';
+import Examples, { type Example, type Item } from '../components/landing/Examples.astro';
+import Build from '../components/landing/Build.astro';
 import data from '../data/examples.json';
 import aldusLogo from '../assets/aldus-lockup.svg?raw';
 import { format } from '../lib/jsonfmt';
@@ -30,6 +31,119 @@ const loopPage = sample.content.find((c: { id: string }) => c.id === 'infinite-l
 const tidy = (v: unknown): unknown =>
 	typeof v === 'number' ? Math.round(v * 1e4) / 1e4 : Array.isArray(v) ? v.map(tidy) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, tidy(x)])) : v;
 const fieldGuideSource = format(tidy(loopPage)) + '\n';
+
+// The examples, in the order the shelf shows them.
+const items: Item[] = [
+	{
+		ex: ex.poster,
+		word: 'Poster',
+		size: '18 × 24 in',
+		title: 'A festival poster, bleed and all.',
+		text: 'Eighteen by twenty-four inches with an eighth of an inch of bleed on every side. A title drawn as outlines, a lineup in three columns, a QR code that scans, colours taken from the art.',
+		file: 'poster.json',
+		source: read('poster'),
+		kind: 'poster',
+		bleed: 0.125,
+		dims: ['18 in', '24 in'],
+		specs: ['18 × 24 in + bleed', 'Bricolage Grotesque, Instrument Sans and Serif'],
+		alt: 'A festival poster: Solstice, a halftone sun over pink and blue hills, with the lineup for three nights.',
+	},
+	{
+		ex: ex.invoice,
+		word: 'Invoice',
+		size: 'A4',
+		title: 'An invoice that adds up.',
+		text: 'A4 with a ruled table of line items, totals, payment details and a QR code to pay by card. Change a line in the JSON and the page follows.',
+		file: 'invoice.json',
+		source: read('invoice'),
+		kind: 'page',
+		dims: ['210 mm', '297 mm'],
+		specs: ['A4', 'Instrument Sans and Serif, JetBrains Mono'],
+		alt: 'An invoice from Halden & Vey to the Lake Sevan Arts Foundation, with five line items and a total of €16,960.',
+	},
+	{
+		ex: ex.deck,
+		word: 'Deck',
+		size: '16 : 9',
+		title: 'Slides, with charts drawn from data.',
+		text: 'Four 16:9 slides from one master: a hero image, big numbers with a sparkline, a bar chart built from rectangles, a quote. Folio and footer come from the master.',
+		file: 'deck.json',
+		source: read('deck'),
+		kind: 'deck',
+		dims: ['960 pt', '540 pt'],
+		specs: ['960 × 540 pt', 'Geist and Instrument Serif'],
+		alt: 'A four-slide pitch deck for Lucent: title slide, traction numbers, a revenue bar chart and a customer quote.',
+	},
+	{
+		ex: ex['field-guide'],
+		word: 'Book',
+		size: '6 × 9 in',
+		title: 'Pages from a published book.',
+		text: 'Two pages of A Field Guide to Software Bugs, rebuilt from the book’s own text and art: a plate inside a plate inside a plate, and a caption set around a circle.',
+		file: 'field-guide.json',
+		source: fieldGuideSource,
+		excerpt: 'one page of seven',
+		kind: 'spread',
+		dims: ['6 + 6 in', '9 in'],
+		specs: ['6 × 9 in', 'Adobe Caslon Pro, Big Caslon and Caveat', 'Book by Levon Arakelyan'],
+		alt: 'Two pages from A Field Guide to Software Bugs: The Stack Overflow, with a plate of the page inside itself, and The Infinite Loop, with ants marching in a circle.',
+	},
+	{
+		ex: ex.cover,
+		word: 'Cover',
+		size: '12.6 × 9 in',
+		title: 'A cover wrap, spine, seal and barcode.',
+		text: 'Back, spine and front on one sheet, with bleed. The title drawn as outlines over the art, a prize seal with its words set around a circle, the title turned down the spine, and an EAN-13 barcode drawn from the ISBN.',
+		file: 'cover.json',
+		source: read('cover'),
+		kind: 'cover',
+		bleed: 0.125,
+		spine: [441, 484.2],
+		dims: ['12.6 in', '9 in'],
+		specs: ['6 × 9 in, 0.6 in spine, 0.125 in bleed', 'Fraunces, Newsreader, Instrument Sans, JetBrains Mono'],
+		alt: 'The cover wrap of Moonflower Hours by Ines Albrecht: pink moonflowers, luna moths and a gold moon over a garden wall on the front, with a prize seal; the hook, blurb, reviews and barcode on the back.',
+	},
+	{
+		ex: ex.magazine,
+		word: 'Magazine',
+		size: '8.5 × 11 in',
+		title: 'A magazine feature.',
+		text: 'A photograph to the bleed, then two justified columns with a drop cap, a pull quote and a picture cut to a circle. Text and folios on facing pages.',
+		file: 'magazine.json',
+		source: read('magazine'),
+		kind: 'spread',
+		dims: ['8.5 + 8.5 in', '11 in'],
+		specs: ['8.5 × 11 in pages', 'Newsreader, Instrument Serif and Sans'],
+		alt: 'A magazine spread: hands setting metal type on the left page; the feature The weight of a letter on the right.',
+	},
+	{
+		ex: ex.menu,
+		word: 'Menu',
+		size: '7 × 14 in',
+		title: 'A menu with dot leaders.',
+		text: 'Courses, dishes and prices, the dots running to the price on every line, under a watercolour of lemons and figs that bleeds off the top of the page.',
+		file: 'menu.json',
+		source: read('menu'),
+		kind: 'page',
+		dims: ['7 in', '14 in'],
+		specs: ['7 × 14 in', 'Fraunces and Newsreader'],
+		alt: 'A dinner menu for Citron with a watercolour of lemons and figs, four courses and prices.',
+	},
+	{
+		ex: ex.calendar,
+		word: 'Calendar',
+		size: '11 × 17 in',
+		title: 'A month from one element.',
+		text: 'The grid, the weekdays and the days around the month come from a single calendar element, under a woodblock print.',
+		file: 'calendar.json',
+		source: read('calendar'),
+		kind: 'page',
+		dims: ['11 in', '17 in'],
+		specs: ['11 × 17 in', 'Instrument Serif and Sans'],
+		alt: 'A wall calendar page for January 2028 with a woodblock print of a lake at dawn.',
+	},
+];
+const buildSteps = (data as unknown as { build: { steps: { label: string; note: string; count: number; src: string; px: [number, number]; layout_ms: number }[] } }).build.steps;
 
 const installs = [
 	{ id: 'npx', label: 'npx', cmd: 'npx matenadar build doc.json -o doc.pdf --check' },
@@ -186,32 +300,6 @@ const bar = [
 
 			<div class="hero__glyph" data-glyph>
 				<canvas class="hero__canvas" aria-hidden="true"></canvas>
-				<svg class="hero__construct" viewBox="0 0 100 100" aria-hidden="true" data-construct>
-					<g class="c-guides">
-						<line x1="-16" y1="14" x2="700" y2="14" pathLength="1"></line>
-						<line x1="-16" y1="86" x2="700" y2="86" pathLength="1"></line>
-						<line x1="-16" y1="58" x2="700" y2="58" class="c-dash"></line>
-						<line x1="22.5" y1="2" x2="22.5" y2="160" pathLength="1"></line>
-						<line x1="64.5" y1="2" x2="64.5" y2="160" pathLength="1"></line>
-						<line x1="43.5" y1="22" x2="43.5" y2="140" class="c-dash"></line>
-						<line x1="84.5" y1="6" x2="84.5" y2="36" class="c-dash"></line>
-					</g>
-					<g class="c-arcs">
-						<circle cx="43.5" cy="58" r="21" class="c-dash"></circle>
-						<circle cx="43.5" cy="58" r="28" pathLength="1"></circle>
-						<circle cx="43.5" cy="58" r="14" pathLength="1"></circle>
-						<line x1="43.5" y1="58" x2="58.35" y2="72.85" pathLength="1"></line>
-					</g>
-					<g class="c-nodes">
-						<rect x="21.7" y="13.2" width="1.6" height="1.6"></rect>
-						<rect x="21.7" y="57.2" width="1.6" height="1.6"></rect>
-						<rect x="63.7" y="57.2" width="1.6" height="1.6"></rect>
-						<rect x="63.7" y="20.2" width="1.6" height="1.6"></rect>
-						<rect x="83.7" y="20.2" width="1.6" height="1.6"></rect>
-						<rect x="42.7" y="78.2" width="1.6" height="1.6"></rect>
-						<path d="M42.3 58h2.4M43.5 56.8v2.4"></path>
-					</g>
-				</svg>
 				<span class="glabel" style="left:100%;top:14%">cap height 72</span>
 				<span class="glabel" style="left:100%;top:58%">bowl centre</span>
 				<span class="glabel glabel--r" style="left:59%;top:74%">r 21</span>
@@ -278,134 +366,9 @@ const bar = [
 			<p class="visually-hidden">Books, invoices, pitch decks, posters, cover wraps, magazines, menus and calendars, to PDF, SVG, PNG and EPUB 3.</p>
 		</section>
 
-		<section class="showcase" id="examples" aria-labelledby="examples-title">
-			<div class="showcase__intro" data-guides="intro">
-				<div class="showcase__head wrap">
-					<h2 class="section-title" id="examples-title" data-reveal data-baselines>
-						One model. <em>Any document.</em>
-					</h2>
-					<p class="section-lead" data-reveal>
-						Every page below was set by <Name /> from the JSON beside it, as you see it: nothing retouched, nothing mocked up. Point at the page to find the JSON that made it, or at a line to find what it made. Inspect shows the whole layout report.
-					</p>
-				</div>
-			</div>
+		<Examples items={items} />
 
-			<Plate
-				ex={ex.poster}
-				word="Poster"
-				title="A festival poster, bleed and all."
-				text="Eighteen by twenty-four inches with an eighth of an inch of bleed on every side. A title drawn as outlines, a lineup in three columns, a QR code that scans, colours taken from the art."
-				file="poster.json"
-				source={read('poster')}
-				kind="poster"
-				bleed={0.125}
-				dims={['18 in', '24 in']}
-				specs={['18 × 24 in + bleed', 'Bricolage Grotesque, Instrument Sans and Serif']}
-				alt="A festival poster: Solstice, a halftone sun over pink and blue hills, with the lineup for three nights."
-			/>
-
-			<Plate
-				ex={ex.invoice}
-				word="Invoice"
-				title="An invoice that adds up."
-				text="A4 with a ruled table of line items, totals, payment details and a QR code to pay by card. Change a line in the JSON, rebuild, and the page follows."
-				file="invoice.json"
-				source={read('invoice')}
-				kind="page"
-				flip
-				dims={['210 mm', '297 mm']}
-				specs={['A4', 'Instrument Sans and Serif, JetBrains Mono']}
-				alt="An invoice from Halden & Vey to the Lake Sevan Arts Foundation, with five line items and a total of €16,960."
-			/>
-
-			<Plate
-				ex={ex.deck}
-				word="Deck"
-				title="Slides, with charts drawn from data."
-				text="Four 16:9 slides from one master: a hero image, big numbers with a sparkline, a bar chart built from rectangles, a quote. Folio and footer come from the master."
-				file="deck.json"
-				source={read('deck')}
-				kind="deck"
-				dims={['960 pt', '540 pt']}
-				specs={['960 × 540 pt', 'Geist and Instrument Serif']}
-				alt="A four-slide pitch deck for Lucent: title slide, traction numbers, a revenue bar chart and a customer quote."
-			/>
-
-			<Plate
-				ex={ex['field-guide']}
-				word="Book"
-				title="Pages from a published book."
-				text="Two pages of A Field Guide to Software Bugs, rebuilt from the book’s own text and art: a plate inside a plate inside a plate, and a caption set around a circle."
-				file="field-guide.json"
-				source={fieldGuideSource}
-				excerpt="one page of seven"
-				kind="spread"
-				flip
-				dims={['6 + 6 in', '9 in']}
-				specs={['6 × 9 in', 'Adobe Caslon Pro, Big Caslon and Caveat', 'Book by Levon Arakelyan']}
-				alt="Two pages from A Field Guide to Software Bugs: The Stack Overflow, with a plate of the page inside itself, and The Infinite Loop, with ants marching in a circle."
-			/>
-
-			<Plate
-				ex={ex.cover}
-				word="Cover"
-				title="A cover wrap, spine, seal and barcode."
-				text="Back, spine and front on one sheet, with bleed. The title drawn as outlines over the art, a prize seal with its words set around a circle, the title turned down the spine, and an EAN-13 barcode drawn from the ISBN."
-				file="cover.json"
-				source={read('cover')}
-				kind="cover"
-				bleed={0.125}
-				spine={[441, 484.2]}
-				dims={['12.6 in', '9 in']}
-				specs={['6 × 9 in, 0.6 in spine, 0.125 in bleed', 'Fraunces, Newsreader, Instrument Sans, JetBrains Mono']}
-				alt="The cover wrap of Moonflower Hours by Ines Albrecht: pink moonflowers, luna moths and a gold moon over a garden wall on the front, with a prize seal; the hook, blurb, reviews and barcode on the back."
-			/>
-
-			<Plate
-				ex={ex.magazine}
-				word="Magazine"
-				title="A magazine feature."
-				text="A photograph to the bleed, then two justified columns with a drop cap, a pull quote and a picture cut to a circle. Text and folios on facing pages."
-				file="magazine.json"
-				source={read('magazine')}
-				kind="spread"
-				flip
-				dims={['8.5 + 8.5 in', '11 in']}
-				specs={['8.5 × 11 in pages', 'Newsreader, Instrument Serif and Sans']}
-				alt="A magazine spread: hands setting metal type on the left page; the feature The weight of a letter on the right."
-			/>
-
-			<div class="duo" data-guides="duo">
-				<div class="duo__in wrap">
-					<Plate
-						ex={ex.menu}
-						word="Menu"
-						title="A menu with dot leaders."
-						text="Courses, dishes and prices, the dots run to the price on every line."
-						file="menu.json"
-						source={read('menu')}
-						kind="page"
-						guides={false}
-						dims={['7 in', '14 in']}
-						specs={['7 × 14 in', 'Fraunces and Newsreader']}
-						alt="A dinner menu for Citron with a watercolour of lemons and figs, four courses and prices."
-					/>
-					<Plate
-						ex={ex.calendar}
-						word="Calendar"
-						title="A month from one element."
-						text="The grid, the weekdays and the days around the month come from a single calendar element."
-						file="calendar.json"
-						source={read('calendar')}
-						kind="page"
-						guides={false}
-						dims={['11 in', '17 in']}
-						specs={['11 × 17 in', 'Instrument Serif and Sans']}
-						alt="A wall calendar page for January 2028 with a woodblock print of a lake at dawn."
-					/>
-				</div>
-			</div>
-		</section>
+		<Build steps={buildSteps} doc={read('poster')} file="poster.json" page={{ w: 1296, h: 1728, bleed: 9 }} />
 
 		<section class="aldus" id="aldus" aria-labelledby="aldus-title" data-guides="aldus">
 			<div class="aldus__head wrap">
@@ -414,13 +377,13 @@ const bar = [
 						The engine <em>behind Aldus.</em>
 					</h2>
 					<p class="section-lead" data-reveal>
-						Aldus, the publishing studio for authors, lays out its books with <Name>:</Name> the interiors, the cover wraps and the ebooks, checked before they go to print. The covers here are from books made in Aldus; the pages between them were rebuilt in <Name /> from published books.
+						Aldus, the AI book studio for self-published authors, lays out its books with <Name>:</Name> the interiors, the cover wraps and the ebooks, checked before they go to print. The covers here are from books made in Aldus; the pages between them were rebuilt in <Name /> from published books.
 					</p>
 				</div>
-				<a class="bookplate" href="https://aldus.com" rel="external" data-reveal data-bookplate>
+				<a class="bookplate" href="https://askaldus.com" rel="external" data-reveal data-bookplate>
 					<span class="bookplate__logo" aria-label="Aldus" role="img" set:html={aldusLogo} />
-					<span class="bookplate__line">The publishing studio for authors</span>
-					<span class="bookplate__cta">aldus.com <span aria-hidden="true">↗</span></span>
+					<span class="bookplate__line">The AI book studio for self-published authors</span>
+					<span class="bookplate__cta">askaldus.com <span aria-hidden="true">↗</span></span>
 				</a>
 			</div>
 			<div class="wall" data-wall>
@@ -639,7 +602,7 @@ const bar = [
 				</div>
 				<div>
 					<p class="footer__h">Elsewhere</p>
-					<a href="https://aldus.com" rel="external">Aldus</a>
+					<a href="https://askaldus.com" rel="external">Aldus</a>
 					<a href="https://levships.com" rel="external">levships.com</a>
 					<a href="https://github.com/lvnr" rel="external">@lvnr</a>
 					<a href="/fancy/">The 3D desk</a>

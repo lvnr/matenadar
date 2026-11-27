@@ -1,0 +1,104 @@
+---
+/**
+ * The poster from the examples, set from nothing one step at a time: each
+ * step adds a few elements to its page, and the engine sets the whole page
+ * again. The pages are the engine's renders of each step
+ * (scripts/render-examples.py, examples/poster/steps.json); the JSON of a
+ * step is the poster's own with its later elements left out, written out
+ * here in the browser the way the file is (src/scripts/build.ts).
+ */
+import Name from '../Name.astro';
+
+interface Step {
+	label: string;
+	note: string;
+	count: number;
+	src: string;
+	px: [number, number];
+	layout_ms: number;
+}
+interface Props {
+	steps: Step[];
+	/** The whole document, as its file has it. */
+	doc: string;
+	file: string;
+	/** The page's trim and bleed, in points. */
+	page: { w: number; h: number; bleed: number };
+}
+
+const { steps, doc, file, page } = Astro.props;
+const pct = (v: number, of: number) => `${((v / of) * 100).toFixed(3)}%`;
+const last = steps.length - 1;
+const W = page.w + 2 * page.bleed;
+const H = page.h + 2 * page.bleed;
+---
+
+<section class="build" id="build" aria-labelledby="build-title" data-guides="build" data-build>
+	<div class="build__head wrap">
+		<h2 class="section-title" id="build-title" data-reveal data-baselines>
+			One element <em>at a time.</em>
+		</h2>
+		<p class="section-lead" data-reveal>
+			The poster above, set from an empty sheet in {steps.length} steps. Each step adds a few lines to the JSON, and <Name /> sets the whole page again, in the milliseconds shown.
+		</p>
+	</div>
+	<div class="build__body wrap">
+		<div class="build__code glass">
+			<div class="code__bar">
+				<span class="code__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+				<span class="code__file">{file}</span>
+				<span class="code__meta" data-build-meta>Step {steps.length} of {steps.length}</span>
+				<span class="code__tools">
+					<button class="code__play" type="button" data-build-play aria-pressed="false">
+						<svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.2v9.6L12.6 8z"></path></svg>
+						<svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 3h2.4v10H4.5zM9.1 3h2.4v10H9.1z"></path></svg>
+						<span data-build-play-label>Play</span>
+					</button>
+				</span>
+			</div>
+			<div class="code__body">
+				<pre class="code__pre" tabindex="0" aria-label={`${file}, as the step leaves it`} data-build-code><code></code></pre>
+			</div>
+			<div class="code__run">
+				<span class="code__cmd"><span class="code__prompt" aria-hidden="true">$</span> matenadar build {file} -o poster.pdf</span>
+				<span class="code__out" data-build-out>1 page · {steps[last].layout_ms} ms</span>
+			</div>
+		</div>
+		<figure class="build__result">
+			<div class="stage" data-stage data-build-stage data-dims="18 in|24 in">
+				<div class="stage__inner">
+					<div class="sheet sheet--active" style={`--ar: ${W} / ${H}; --k: ${(W / H).toFixed(4)}`}>
+						{
+							steps.map((s, i) => (
+								<img
+									class:list={['build__frame', { 'is-on': i === last }]}
+									src={s.src}
+									width={s.px[0]}
+									height={s.px[1]}
+									alt={i === last ? 'The festival poster, finished: Solstice, the lineup, the dek, the details, a QR code and the colophon.' : ''}
+									loading="lazy"
+									decoding="async"
+									draggable="false"
+									data-frame={i}
+								/>
+							))
+						}
+						<div class="sheet__trim" aria-hidden="true" data-trim style={`--tx:${pct(page.bleed, W)};--ty:${pct(page.bleed, H)}`}></div>
+					</div>
+				</div>
+			</div>
+			<figcaption class="build__caption" data-build-caption>{steps[last].note}</figcaption>
+		</figure>
+	</div>
+	<div class="build__steps wrap" role="tablist" aria-label="Steps" style={`--n:${steps.length}`} data-build-steps>
+		{
+			steps.map((s, i) => (
+				<button type="button" role="tab" class="build__step" aria-selected={i === last ? 'true' : 'false'} tabindex={i === last ? 0 : -1} data-step={i} data-count={s.count} data-ms={s.layout_ms} data-note={s.note}>
+					<span class="build__tick" aria-hidden="true"><i></i></span>
+					<span class="build__label">{s.label}</span>
+				</button>
+			))
+		}
+	</div>
+	<script is:inline type="application/json" data-build-doc set:html={doc.replace(/</g, '\\u003c')} />
+</section>

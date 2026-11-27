@@ -8,11 +8,13 @@
  * they move, as a misregistered print does.
  *
  * Geometry is on the mark's 100-unit grid: stems at x 22.5 and 64.5, the
- * bowl a half circle of radius 21 about (43.5, 58), the arm at y 21, one
- * 14-unit stroke throughout.
+ * bowl a half circle of radius 21 about (43.5, 58), the arm at y 21 to x
+ * 78.5, one 14-unit stroke throughout; then the cursor, a 14-unit block at
+ * x 82.5, printed in a fourth ink (the cobalt), which blinks as the page
+ * arrives.
  */
 
-type Part = 'left stem' | 'bowl' | 'right stem' | 'arm';
+type Part = 'left stem' | 'bowl' | 'right stem' | 'arm' | 'cursor';
 
 interface Dot {
 	hx: number;
@@ -23,12 +25,18 @@ interface Dot {
 	vy: number;
 	r: number;
 	delay: number;
+	/** In the cursor's ink rather than the three plates. */
+	spot: boolean;
 	/** The dot's own heading and strength when the pointer scatters it. */
 	a: number;
 	j: number;
 }
 
 const T = 7; // half the stroke
+/** The cursor's blinks: when they start (seconds after the dots set off), how many, each how long. */
+const BLINK_AT = 2.3;
+const BLINKS = 3;
+const BLINK = 1.06;
 
 function box(px: number, py: number, cx: number, cy: number, hx: number, hy: number) {
 	const qx = Math.abs(px - cx) - hx;
@@ -43,14 +51,21 @@ function parts(x: number, y: number): [Part, number][] {
 		['left stem', box(x, y, 22.5, 36, T, 22)],
 		['bowl', bowl],
 		['right stem', box(x, y, 64.5, 36, T, 22)],
-		['arm', box(x, y, 71, 21, 13.5, T)],
+		['arm', box(x, y, 68, 21, 10.5, T)],
+		['cursor', box(x, y, 89.5, 21, T, T)],
 	];
 }
 
-function sdf(x: number, y: number) {
+function sdf(x: number, y: number): [number, Part] {
 	let d = Infinity;
-	for (const [, v] of parts(x, y)) d = Math.min(d, v);
-	return d;
+	let part: Part = 'bowl';
+	for (const [p, v] of parts(x, y)) {
+		if (v < d) {
+			d = v;
+			part = p;
+		}
+	}
+	return [d, part];
 }
 
 export function partAt(x: number, y: number): Part | null {
@@ -110,8 +125,8 @@ export function mountGlyph(canvas: HTMLCanvasElement, opts: GlyphOptions = {}) {
 				const v = j * pitch;
 				const gx = 50 + u * ca - v * sa;
 				const gy = 50 + u * sa + v * ca;
-				if (gx < 8 || gx > 92 || gy < 8 || gy > 92) continue;
-				const d = sdf(gx, gy);
+				if (gx < 8 || gx > 99 || gy < 8 || gy > 92) continue;
+				const [d, part] = sdf(gx, gy);
 				// Ink coverage across a soft edge, as a scanned stroke would have.
 				const cov = Math.min(1, Math.max(0, 0.5 - d / 2.6));
 				if (cov <= 0.02) continue;
@@ -126,6 +141,7 @@ export function mountGlyph(canvas: HTMLCanvasElement, opts: GlyphOptions = {}) {
 					vy: 0,
 					r: Math.sqrt(cov) * pitch * 0.47 * (size / 100),
 					delay: gx / 100,
+					spot: part === 'cursor',
 					a: Math.random() * Math.PI * 2,
 					j: 0.55 + Math.random() * 0.9,
 				});
@@ -147,8 +163,8 @@ export function mountGlyph(canvas: HTMLCanvasElement, opts: GlyphOptions = {}) {
 
 	function colors() {
 		return dark
-			? { mode: 'screen' as GlobalCompositeOperation, inks: ['#00e5ff', '#ff2fb0', '#ffe600'] }
-			: { mode: 'multiply' as GlobalCompositeOperation, inks: ['#00a3e0', '#e5007d', '#ffd200'] };
+			? { mode: 'screen' as GlobalCompositeOperation, inks: ['#00e5ff', '#ff2fb0', '#ffe600'], spot: '#7b89ff' }
+			: { mode: 'multiply' as GlobalCompositeOperation, inks: ['#00a3e0', '#e5007d', '#ffd200'], spot: '#2f45ff' };
 	}
 
 	function step(dt: number, now: number) {
@@ -207,7 +223,7 @@ export function mountGlyph(canvas: HTMLCanvasElement, opts: GlyphOptions = {}) {
 	}
 
 	function draw(now: number) {
-		const { mode, inks } = colors();
+		const { mode, inks, spot } = colors();
 		const w = canvas.width;
 		const h = canvas.height;
 		ctx!.setTransform(1, 0, 0, 1, 0, 0);
@@ -229,6 +245,7 @@ export function mountGlyph(canvas: HTMLCanvasElement, opts: GlyphOptions = {}) {
 			ctx!.beginPath();
 			const [sa, sb] = shifts[p];
 			for (const d of dots) {
+				if (d.spot) continue;
 				const show = opts.reduced ? 1 : Math.min(1, Math.max(0, (age - d.delay * 0.9) / 0.35));
 				if (show <= 0) continue;
 				const wave = 1 + 0.07 * Math.sin(breathe * 1.3 + d.hx * 0.018 + d.hy * 0.011);
@@ -240,6 +257,28 @@ export function mountGlyph(canvas: HTMLCanvasElement, opts: GlyphOptions = {}) {
 			}
 			ctx!.fill();
 		}
+		// The cursor, in its own ink, solid but for its blinks.
+		if (!cursorOn(age)) return;
+		ctx!.globalCompositeOperation = 'source-over';
+		ctx!.fillStyle = spot;
+		ctx!.beginPath();
+		for (const d of dots) {
+			if (!d.spot) continue;
+			const show = opts.reduced ? 1 : Math.min(1, Math.max(0, (age - d.delay * 0.9) / 0.35));
+			if (show <= 0) continue;
+			const r = d.r * show;
+			ctx!.moveTo(d.x + r, d.y);
+			ctx!.arc(d.x, d.y, r, 0, Math.PI * 2);
+		}
+		ctx!.fill();
+	}
+
+	/** Three blinks once the dots are home, as a cursor waits for the next letter. */
+	function cursorOn(age: number) {
+		if (opts.reduced) return true;
+		const t = age - BLINK_AT;
+		if (t < 0 || t > BLINKS * BLINK) return true;
+		return t % BLINK < BLINK / 2;
 	}
 
 	function frame(now: number) {
@@ -257,8 +296,9 @@ export function mountGlyph(canvas: HTMLCanvasElement, opts: GlyphOptions = {}) {
 		step(dt / 2, now);
 		const energy = step(dt / 2, now);
 		draw(now);
-		// At rest, stop drawing until the pointer moves again.
-		const settled = !shock && energy < 0.02 && now - born > 2600 && (!pointer.inside || now - moved > 500);
+		// At rest, stop drawing until the pointer moves again (the cursor's blinks done).
+		const blinking = (now - born) / 1000 < BLINK_AT + BLINKS * BLINK + 0.05;
+		const settled = !shock && !blinking && energy < 0.02 && now - born > 2600 && (!pointer.inside || now - moved > 500);
 		if (settled) {
 			running = false;
 			draw(now);

@@ -20,13 +20,24 @@ npm run deploy    # build, the 3D desk into dist/fancy/, then `wrangler deploy`
   origin.
 - **Examples:** every page the front page shows is the engine's own output.
   The documents are in `examples/` (one folder each, with its art; the open
-  licence fonts come from `examples/fonts/fetch.sh`).
+  licence fonts and their licences come from `examples/fonts/fetch.sh`).
   `scripts/render-examples.py` builds them with `../target/release/matenadar`
-  and writes the renders, PDFs and JSON to `public/examples/`, the layout
-  reports and timings to `src/data/examples.json`, and the social card
-  (`examples/og/doc.json`) to `public/og.jpg`. Run it after an example or the
-  engine changes; the site itself never needs the engine.
-  `scripts/jsonfmt.py` formats an example's JSON the way the page shows it.
+  and writes the renders, PDFs and JSON to `public/examples/`, the poster set
+  one step at a time (`examples/poster/steps.json`) to
+  `public/examples/build/`, the layout reports, timings and fingerprints to
+  `src/data/examples.json`, and the social card (`examples/og/doc.json`) to
+  `public/og.jpg`. Run it after an example or the engine changes; the site
+  itself never needs the engine. `scripts/jsonfmt.py` formats an example's
+  JSON the way the page shows it.
+- **Edit live:** the examples can be edited in the page. `src/scripts/live.ts`
+  loads `@matenadar/wasm` from jsDelivr into a worker only when asked, with the
+  example's faces and pictures, which `astro.config.mjs` serves from
+  `examples/` (fonts under names without brackets) rather than keeping copies
+  in `public/`. The book's pages are not editable: its faces are licensed.
+- **The light:** `src/scripts/guides.ts` draws the construction lines and the
+  pointer's light through them (and through the hero's screen and the big
+  words); `src/scripts/light-hot.ts` adds its HDR core on screens that show
+  more than paper white.
 - **Content:** the docs are in `src/content/docs/docs/`, distilled from
   `docs/model.md`, `crates/matenadar/src/{main,serve,lib}.rs` and
   `crates/matenadar-wasm/js/matenadar.d.ts`. Keep them in step with those files.

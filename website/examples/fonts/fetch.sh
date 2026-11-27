@@ -19,4 +19,10 @@ for f in \
   name=$(basename "$f" | sed 's/%5B/[/; s/%5D/]/')
   [ -f "$name" ] || curl -fsSL "$B/$f" -o "$name"
 done
+# Each family's licence, which travels with its faces (the site serves them
+# for editing the examples live).
+for fam in InstrumentSans:instrumentsans InstrumentSerif:instrumentserif Fraunces:fraunces \
+  JetBrainsMono:jetbrainsmono BricolageGrotesque:bricolagegrotesque Geist:geist Newsreader:newsreader; do
+  [ -f "OFL-${fam%%:*}.txt" ] || curl -fsSL "$B/${fam##*:}/OFL.txt" -o "OFL-${fam%%:*}.txt"
+done
 echo "fonts ready in $(pwd)"

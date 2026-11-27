@@ -1,0 +1,11 @@
+[
+  { "count": 0, "label": "An empty sheet", "note": "18 × 24 in, with an eighth of an inch of bleed all round" },
+  { "count": 1, "label": "The art, to the bleed", "note": "One image, cropped to its focus" },
+  { "count": 4, "label": "A line of type above", "note": "Two text frames and a rule" },
+  { "count": 5, "label": "The title, as outlines", "note": "Lettering: drawn, not set, so it can run to the edge" },
+  { "count": 8, "label": "The lineup", "note": "Three text frames, one style per kind of line" },
+  { "count": 9, "label": "The dek", "note": "Two lines in the serif, over the hills" },
+  { "count": 11, "label": "The practical details", "note": "A rule, then the times and the pass" },
+  { "count": 12, "label": "A QR code that scans", "note": "Drawn as one vector shape" },
+  { "count": 13, "label": "The colophon", "note": "Turned up the side, where the trim leaves room" }
+]

@@ -1,11 +1,14 @@
 /**
  * The landing page's behaviour: theme, header, install tabs, copying, the
- * hero's glyph, the construction layer, motion on arrival and on scroll,
- * the examples' pointing and inspecting, the runtimes, the screens behind
- * the closing and the wordmark at the foot. Motion is the `motion`
+ * hero's glyph (glyph.ts), the construction layer and its light (guides.ts),
+ * motion on arrival and on scroll, the examples (examples.ts, live.ts), the
+ * poster set one element at a time (build.ts), the runtimes, the screens
+ * behind the closing and the wordmark at the foot. Motion is the `motion`
  * library's DOM API.
  */
 import { animate, inView, scroll, stagger } from 'motion';
+import { mountBuild } from './build';
+import { mountExamples, press } from './examples';
 import { mountGlyph } from './glyph';
 import { mountGuides } from './guides';
 
@@ -113,11 +116,8 @@ if (canvas) {
 }
 
 if (!reduced) {
-	// The construction first, then the words, as a page is drawn up before it is set.
-	const lines = $$<SVGGeometryElement>('.hero__construct line:not(.c-dash), .hero__construct circle:not(.c-dash)');
-	animate(lines, { strokeDashoffset: [1, 0] }, { duration: 1.4, delay: stagger(0.06), ease });
-	animate('.hero__construct .c-dash', { opacity: [0, 1] }, { duration: 0.8, delay: stagger(0.08, { startDelay: 0.5 }) });
-	animate('.hero__construct .c-nodes, .glabel, .readout', { opacity: [0, 1] }, { duration: 0.6, delay: stagger(0.05, { startDelay: 0.9 }) });
+	// The construction draws itself first (guides.ts), then the words, as a page is drawn up before it is set.
+	animate('.glabel, .readout', { opacity: [0, 1] }, { duration: 0.6, delay: stagger(0.08, { startDelay: 1.6 }) });
 	animate('.hero__title .line__in', { transform: ['translateY(105%)', 'translateY(0%)'] }, { duration: 1.1, delay: stagger(0.12, { startDelay: 0.15 }), ease });
 	animate('[data-fade]', { opacity: [0, 1], transform: ['translateY(22px)', 'translateY(0px)'] }, { duration: 0.9, delay: stagger(0.1, { startDelay: 0.55 }), ease });
 }
@@ -137,14 +137,11 @@ if (!reduced) {
 		{ margin: '0px 0px -12% 0px' },
 	);
 
-	// The giant words drift against the scroll, past the edges of the screen.
-	for (const word of $$('[data-drift]')) {
-		const plate = word.closest('[data-plate]') as HTMLElement;
-		const flip = plate.classList.contains('plate--flip');
-		scroll(animate(word, { transform: flip ? ['translateX(12%)', 'translateX(-8%)'] : ['translateX(-12%)', 'translateX(8%)'] }, { ease: 'linear' }), {
-			target: plate,
-			offset: ['start end', 'end start'],
-		});
+	// The examples' giant word drifts against the scroll, past the edge of the screen.
+	const word = $('[data-giant]');
+	const showcase = $('[data-examples]');
+	if (word && showcase) {
+		scroll(animate(word, { transform: ['translateX(-6%)', 'translateX(5%)'] }, { ease: 'linear' }), { target: showcase, offset: ['start end', 'end start'] });
 	}
 	const closing = $('.closing');
 	if (closing) {
@@ -154,104 +151,15 @@ if (!reduced) {
 
 	// A page arrives the way a sheet comes off the press: the plates pass
 	// over it, then the paper settles.
-	inView(
-		'.stage',
-		(stage) => {
-			const inner = $('.stage__inner', stage) as HTMLElement;
-			const sweep = animate(inner, { clipPath: ['inset(-60px 100% -60px -60px)', 'inset(-60px -60px -60px -60px)'] }, { duration: 1.25, ease });
-			sweep.finished.then(() => (inner.style.clipPath = 'none'));
-			const sheets = $$('.sheet', stage).filter((s) => getComputedStyle(s).display !== 'none');
-			animate(sheets, { transform: ['translateY(28px)', 'translateY(0px)'] }, { duration: 1.4, delay: stagger(0.12), ease });
-		},
-		{ margin: '0px 0px -10% 0px' },
-	);
+	inView('.stage', (stage) => press(stage as HTMLElement, reduced), { margin: '0px 0px -10% 0px' });
 }
 
-// ------------------------------------------------------------------ plates
+// ------------------------------------------------------------------ examples
 
-for (const plate of $$('[data-plate]')) {
-	const lines = $$('.ln[data-id]', plate);
-	const boxes = $$('.box', plate);
-	const pre = $('.code__pre', plate);
-	const byId = (id: string) => boxes.filter((b) => b.dataset.id === id);
-	const linesOf = (id: string) => lines.filter((l) => l.dataset.id === id);
-	let hot = '';
-	const light = (id: string, scrollCode: boolean) => {
-		if (id === hot) return;
-		for (const el of [...byId(hot), ...linesOf(hot)]) el.classList.remove('is-hot');
-		hot = id;
-		if (!id) return;
-		for (const el of [...byId(id), ...linesOf(id)]) el.classList.add('is-hot');
-		const first = linesOf(id)[0];
-		if (scrollCode && first && pre) {
-			const top = first.offsetTop - pre.clientHeight / 3;
-			const visible = first.offsetTop > pre.scrollTop && first.offsetTop < pre.scrollTop + pre.clientHeight - 30;
-			if (!visible) pre.scrollTo({ top, behavior: reduced ? 'auto' : 'smooth' });
-		}
-	};
-	plate.addEventListener('pointerover', (e) => {
-		const t = e.target as HTMLElement;
-		const line = t.closest<HTMLElement>('.ln[data-id]');
-		const box = t.closest<HTMLElement>('.box');
-		if (line) light(line.dataset.id || '', false);
-		else if (box) light(box.dataset.id || '', true);
-	});
-	plate.addEventListener('pointerleave', () => light('', false));
-	$('.code__pre', plate)?.addEventListener('pointerleave', () => light('', false));
-
-	// From the page to the JSON: the innermost box under the pointer lights
-	// its lines and brings them into view.
-	for (const sheet of $$('.sheet', plate)) {
-		const boxes = $$('.box', sheet)
-			.map((b) => ({ id: b.dataset.id || '', r: (b.dataset.r || '').split(',').map(Number) }))
-			.filter((b) => b.r.length === 4)
-			.sort((a, b) => (a.r[2] - a.r[0]) * (a.r[3] - a.r[1]) - (b.r[2] - b.r[0]) * (b.r[3] - b.r[1]));
-		if (!boxes.length) continue;
-		sheet.classList.add('is-pointable');
-		sheet.addEventListener('pointermove', (e) => {
-			const rect = sheet.getBoundingClientRect();
-			const u = (e.clientX - rect.left) / rect.width;
-			const v = (e.clientY - rect.top) / rect.height;
-			const hit = boxes.find((b) => u >= b.r[0] && u <= b.r[2] && v >= b.r[1] && v <= b.r[3]);
-			light(hit ? hit.id : '', true);
-		});
-		sheet.addEventListener('pointerleave', () => light('', false));
-	}
-
-	// Inspect: the layout report's boxes over the page.
-	const inspect = $<HTMLButtonElement>('[data-inspect]', plate);
-	inspect?.addEventListener('click', () => {
-		const on = !plate.classList.contains('is-inspecting');
-		plate.classList.toggle('is-inspecting', on);
-		inspect.setAttribute('aria-pressed', String(on));
-	});
-
-	// Deck: thumbnails choose the slide; it moves on by itself until touched.
-	const thumbs = $$<HTMLButtonElement>('.deck-nav__thumb', plate);
-	if (thumbs.length) {
-		const sheets = $$('.sheet', plate);
-		let current = 0;
-		let auto = !reduced;
-		const show = (i: number) => {
-			current = i;
-			sheets.forEach((s, k) => s.classList.toggle('sheet--active', k === i));
-			thumbs.forEach((t, k) => t.setAttribute('aria-selected', String(k === i)));
-			if (!reduced) animate(sheets[i], { opacity: [0.4, 1], transform: ['scale(0.985)', 'scale(1)'] }, { duration: 0.5, ease });
-		};
-		thumbs.forEach((t, i) =>
-			t.addEventListener('click', () => {
-				auto = false;
-				show(i);
-			}),
-		);
-		let timer = 0;
-		inView(plate, () => {
-			timer = window.setInterval(() => auto && show((current + 1) % sheets.length), 4200);
-			return () => clearInterval(timer);
-		});
-	}
-
-}
+const examples = $('[data-examples]');
+if (examples) mountExamples(examples, { guides, reduced });
+const build = $('[data-build]');
+if (build) mountBuild(build, { reduced });
 
 // ------------------------------------------------------------------ talks back
 
@@ -326,7 +234,7 @@ if (runtimes) {
 		const panel = $('.rt__panel:not([hidden])', runtimes);
 		if (panel) animate($$('.rt__text, .rt__ln, .rt__out, .rt__more', panel), { opacity: [0, 1], transform: ['translateY(6px)', 'translateY(0px)'] }, { duration: 0.5, delay: stagger(0.04), ease });
 		if (scan) animate(scan, { transform: ['translateY(-12%)', 'translateY(1120%)'], opacity: [0, 1, 1, 0] }, { duration: 0.95, ease: 'linear' });
-		setTimeout(() => guides.pulse(section, 'connector'), 120);
+		setTimeout(() => guides.trace(section, 'connector'), 120);
 	};
 	tabs.forEach((t, i) => {
 		t.addEventListener('click', () => select(i, 'pointer'));

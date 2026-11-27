@@ -7,6 +7,7 @@ Builds every document under `examples/` (and the rebuilt book pages under
     public/examples/<id>/p-N.webp       pages at display size (and -s.webp, smaller)
     public/examples/<id>/<id>.pdf       the PDF, for download
     public/examples/<id>/<id>.json      the document itself
+    public/examples/build/step-N.webp   the poster set one step at a time (examples/poster/steps.json)
     src/data/examples.json              sizes, timings and every node's box
     public/og.jpg                       the social card, examples/og/doc.json
 
@@ -48,8 +49,10 @@ EXAMPLES = {
 }
 # Documents whose preflight report the site shows (`check --preset kdp`).
 CHECK = {"draft"}
-# Pages of a published book: shown, not offered for download.
+# Pages of a published book: shown, not offered for download (nor for editing:
+# its faces are licensed, not ours to serve).
 NO_DOWNLOAD = {"field-guide"}
+FONTS = SITE / "examples" / "fonts"
 # The books' samples are set in the faces the books use, installed on the
 # machine (Adobe Caslon Pro and others); the examples bring their own.
 SYSTEM_FONTS = {"field-guide"}
@@ -112,6 +115,26 @@ def element_ids(doc) -> set[str]:
     return ids
 
 
+def pictures(doc) -> set[str]:
+    """The files a document names (its pictures), as it names them."""
+    out = set()
+
+    def walk(v):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if k in ("src", "image") and isinstance(x, str) and not x.startswith(("http:", "https:", "data:")):
+                    out.add(x)
+                else:
+                    walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    walk(doc.get("content"))
+    walk(doc.get("design"))
+    return out
+
+
 def render_example(binary, key, rel, long_px, show):
     doc_path = (SITE / rel).resolve()
     doc = json.loads(doc_path.read_text())
@@ -142,6 +165,7 @@ def render_example(binary, key, rel, long_px, show):
                 if nd["id"] in ids
             ]
             out_pages.append({
+                "page": p["page"],
                 "src": f"/examples/{key}/p-{n}.webp",
                 "small": f"/examples/{key}/p-{n}-s.webp",
                 "w": round(p["width"], 2), "h": round(p["height"], 2),
@@ -150,11 +174,17 @@ def render_example(binary, key, rel, long_px, show):
                 "nodes": nodes,
             })
     downloads = key not in NO_DOWNLOAD
+    files = []
     if downloads:
         shutil.copy(doc_path, dest / f"{key}.json")
+        # What the page needs to set it again in the browser: its pictures (the
+        # site serves them from examples/, see astro.config.mjs).
+        files = sorted(f for f in pictures(doc) if (doc_path.parent / f).is_file())
     else:
         (dest / f"{key}.pdf").unlink()
-    fonts = sorted({f["family"] for f in json.loads(run([binary, "fonts", "--used", str(doc_path), *flags, "--json"]))})
+    used = json.loads(run([binary, "fonts", "--used", str(doc_path), *flags, "--json"]))
+    fonts = sorted({f["family"] for f in used})
+    font_files = sorted({Path(f["file"]).name for f in used if f.get("file") and Path(f["file"]).resolve().parent == FONTS.resolve()})
     # A hash per page; the WebAssembly build gives the same ones for the same
     # document and fonts.
     fingerprints = json.loads(run([binary, "fingerprint", str(doc_path), *flags]))["fingerprints"]
@@ -174,7 +204,42 @@ def render_example(binary, key, rel, long_px, show):
         "pdf": {"href": f"/examples/{key}/{key}.pdf", "bytes": (dest / f"{key}.pdf").stat().st_size} if downloads else None,
         "json": {"href": f"/examples/{key}/{key}.json" if downloads else None, "bytes": doc_path.stat().st_size, "path": str(doc_path.relative_to(REPO))},
         "fonts": sorted({re.sub(r" \d+pt$", "", f) for f in fonts}),
+        "font_files": font_files if downloads else [],
+        "files": files,
     }
+
+
+
+def render_build(binary):
+    """The poster set one step at a time: the first `count` elements of its
+    page at each step (examples/poster/steps.json)."""
+    src = SITE / "examples" / "poster" / "doc.json"
+    doc = json.loads(src.read_text())
+    steps = json.loads((src.parent / "steps.json").read_text())
+    dest = OUT / "build"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    page = doc["content"][0]
+    # Next to the poster, so its fonts and pictures are where it says.
+    tmp_doc = src.parent / "_step.json"
+    out = []
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            for i, st in enumerate(steps, 1):
+                step = {**doc, "content": [{**page, "elements": page["elements"][: st["count"]]}]}
+                tmp_doc.write_text(json.dumps(step, ensure_ascii=False))
+                shutil.rmtree(tmp / "png", ignore_errors=True)
+                report = build(binary, tmp_doc, tmp, 1100 / (24.25 * 72) * 72)
+                png = next((tmp / "png").glob("*.png"))
+                name = f"step-{i}.webp"
+                pw, ph = size_px(png)
+                webp(png, dest / name, pw, 82)
+                out.append({**st, "src": f"/examples/build/{name}", "px": [pw, ph], "layout_ms": round(report["layout_ms"], 1)})
+    finally:
+        tmp_doc.unlink(missing_ok=True)
+    return {"id": "poster", "steps": out}
 
 
 def render_books(binary):
@@ -233,6 +298,9 @@ def main():
     if not a.only or "books" in a.only:
         print("books …", flush=True)
         data["books"] = render_books(a.bin)
+    if not a.only or "build" in a.only:
+        print("build …", flush=True)
+        data["build"] = render_build(a.bin)
     if not a.only or "og" in a.only:
         print("og …", flush=True)
         render_og(a.bin)

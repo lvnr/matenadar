@@ -13,10 +13,10 @@
  */
 import { jsonLines } from '../lib/json-lines';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const CDN = `https://cdn.jsdelivr.net/npm/@matenadar/wasm@${VERSION}/dist/`;
 /** The module's size unpacked: what the download is measured against. */
-const WASM_BYTES = 24_440_146;
+const WASM_BYTES = 24_643_187;
 
 type Pixels = { width: number; height: number; data: Uint8ClampedArray };
 type PageInfo = { page: number; trim: { w: number; h: number }; bleed: { top: number; right: number; bottom: number; left: number } };

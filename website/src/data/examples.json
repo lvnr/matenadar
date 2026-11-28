@@ -141,7 +141,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 18.9,
+   "layout_ms": 19.1,
    "issues": 0,
    "fingerprints": [
     "0fdec995dbc38b673c3ea26f1410e726"
@@ -362,7 +362,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 9.0,
+   "layout_ms": 8.5,
    "issues": 0,
    "fingerprints": [
     "592dd3e5264b3421b037b08f3269e5ef"
@@ -550,7 +550,7 @@
     }
    ],
    "page_count": 4,
-   "layout_ms": 9.6,
+   "layout_ms": 9.8,
    "issues": 0,
    "fingerprints": [
     "d76f8888eba6ae952f3d20287b6eec2e",
@@ -770,7 +770,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 34.6,
+   "layout_ms": 35.8,
    "issues": 0,
    "fingerprints": [
     "458f42c6ec151d8595bb72918fefb7c4"
@@ -927,7 +927,7 @@
     }
    ],
    "page_count": 3,
-   "layout_ms": 34.0,
+   "layout_ms": 33.7,
    "issues": 0,
    "fingerprints": [
     "ea75e1fcea011b5277c4d11f35400626",
@@ -1031,7 +1031,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 14.5,
+   "layout_ms": 14.2,
    "issues": 0,
    "fingerprints": [
     "114c9a44a26e5b3976bcfde70deb04ee"
@@ -1191,7 +1191,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 19.0,
+   "layout_ms": 18.4,
    "issues": 0,
    "fingerprints": [
     "8cc7dbd7778c5c5b4383166f9d8fda90"
@@ -1250,7 +1250,7 @@
     }
    ],
    "page_count": 7,
-   "layout_ms": 31.5,
+   "layout_ms": 34.8,
    "issues": 0,
    "fingerprints": [
     "333d88fc31a227695d4edb496d58b99b",
@@ -1359,7 +1359,7 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 9.6,
+   "layout_ms": 9.4,
    "issues": 0,
    "fingerprints": [
     "fe6f81951e5e5a79021e9b1ca522d59e"
@@ -1428,7 +1428,7 @@
      ]
     }
    ],
-   "layout_ms": 32.2
+   "layout_ms": 32.0
   },
   {
    "slug": "the-twenty-fourth-clue",
@@ -1470,7 +1470,7 @@
      ]
     }
    ],
-   "layout_ms": 45.1
+   "layout_ms": 43.3
   },
   {
    "slug": "idioms-of-the-world",
@@ -1512,7 +1512,7 @@
      ]
     }
    ],
-   "layout_ms": 54.0
+   "layout_ms": 50.5
   },
   {
    "slug": "the-machine-in-the-back-of-the-book",
@@ -1554,7 +1554,7 @@
      ]
     }
    ],
-   "layout_ms": 38.8
+   "layout_ms": 36.8
   },
   {
    "slug": "i-just-had-it",
@@ -1589,7 +1589,7 @@
      ]
     }
    ],
-   "layout_ms": 79.8
+   "layout_ms": 78.2
   },
   {
    "slug": "reverse-coloring",
@@ -1631,7 +1631,7 @@
      ]
     }
    ],
-   "layout_ms": 61.6
+   "layout_ms": 63.1
   },
   {
    "slug": "third-shift-handbook",
@@ -1673,7 +1673,7 @@
      ]
     }
    ],
-   "layout_ms": 54.5
+   "layout_ms": 55.3
   },
   {
    "slug": "christmas-word-search",
@@ -1715,10 +1715,10 @@
      ]
     }
    ],
-   "layout_ms": 35.0
+   "layout_ms": 30.0
   }
  ],
- "version": "0.2.0",
+ "version": "0.3.0",
  "build": {
   "id": "poster",
   "steps": [
@@ -1731,7 +1731,7 @@
      828,
      1100
     ],
-    "layout_ms": 1.5
+    "layout_ms": 1.4
    },
    {
     "count": 1,
@@ -1742,7 +1742,7 @@
      828,
      1100
     ],
-    "layout_ms": 15.8
+    "layout_ms": 15.6
    },
    {
     "count": 4,
@@ -1753,7 +1753,7 @@
      828,
      1100
     ],
-    "layout_ms": 16.6
+    "layout_ms": 16.2
    },
    {
     "count": 5,
@@ -1764,7 +1764,7 @@
      828,
      1100
     ],
-    "layout_ms": 16.5
+    "layout_ms": 16.4
    },
    {
     "count": 8,
@@ -1775,7 +1775,7 @@
      828,
      1100
     ],
-    "layout_ms": 17.0
+    "layout_ms": 17.4
    },
    {
     "count": 9,
@@ -1786,7 +1786,7 @@
      828,
      1100
     ],
-    "layout_ms": 16.9
+    "layout_ms": 17.6
    },
    {
     "count": 11,
@@ -1797,7 +1797,7 @@
      828,
      1100
     ],
-    "layout_ms": 17.3
+    "layout_ms": 18.4
    },
    {
     "count": 12,
@@ -1808,7 +1808,7 @@
      828,
      1100
     ],
-    "layout_ms": 18.7
+    "layout_ms": 19.1
    },
    {
     "count": 13,
@@ -1819,7 +1819,7 @@
      828,
      1100
     ],
-    "layout_ms": 19.2
+    "layout_ms": 19.3
    }
   ]
  }

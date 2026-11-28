@@ -137,6 +137,7 @@ function paint(L: Live) {
 	L.code.innerHTML = jsonLines(text, L.ids)
 		.map((l) => `<span class="ln"${l.id ? ` data-id="${l.id.replace(/"/g, '&quot;')}"` : ''}>${l.html}\n</span>`)
 		.join('');
+	L.item.dispatchEvent(new Event('ex:lines'));
 }
 
 /** Sets the page again from the editor, and draws it over the render. */
@@ -290,13 +291,41 @@ function start(item: HTMLElement): Live | null {
 		item.dispatchEvent(new CustomEvent('ex:point', { detail: { id: lineAt(L, i) } }));
 	});
 	edit.addEventListener('pointerleave', () => item.dispatchEvent(new CustomEvent('ex:point', { detail: { id: '' } })));
+	// The caret picks the element it is in (examples.ts keeps the pick lit).
 	const caret = () => {
 		if (document.activeElement !== edit) return;
 		const i = edit.value.slice(0, edit.selectionStart).split('\n').length - 1;
-		item.dispatchEvent(new CustomEvent('ex:point', { detail: { id: lineAt(L, i) } }));
+		item.dispatchEvent(new CustomEvent('ex:pick', { detail: { id: lineAt(L, i) } }));
 	};
 	edit.addEventListener('keyup', caret);
 	edit.addEventListener('click', caret);
+	// Picked on the page: the caret goes where an edit most likely starts, the
+	// end of the element's first text; failing that, the end of its id line.
+	item.addEventListener('ex:caret', (e) => {
+		if (edit.hidden) return;
+		const id = (e as CustomEvent<{ id: string }>).detail.id;
+		const mine = ([...L.code.children] as HTMLElement[]).flatMap((l, k) => (l.dataset.id === id ? [k] : []));
+		if (!mine.length) return;
+		const rows = edit.value.split('\n');
+		let row = mine[0];
+		let col = rows[row].length - rows[row].trimStart().length;
+		const text = mine.find((k) => /"text":\s*"/.test(rows[k]));
+		const named = mine.find((k) => /"id":/.test(rows[k]));
+		if (text != null) {
+			const m = /"text":\s*"((?:[^"\\]|\\.)*)"/.exec(rows[text]);
+			if (m) {
+				row = text;
+				col = m.index + m[0].length - 1;
+			}
+		} else if (named != null) {
+			row = named;
+			col = rows[named].length;
+		}
+		let at = col;
+		for (let k = 0; k < row; k++) at += rows[k].length + 1;
+		edit.focus({ preventScroll: true });
+		edit.setSelectionRange(at, at);
+	});
 	reset.addEventListener('click', () => {
 		edit.value = original;
 		paint(L);

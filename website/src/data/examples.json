@@ -690,9 +690,9 @@
        "id": "spine-title",
        "kind": "lettering",
        "r": [
-        447.97,
+        452.57,
         44.0,
-        471.4,
+        476.0,
         183.85
        ]
       },
@@ -700,9 +700,9 @@
        "id": "spine-author",
        "kind": "text",
        "r": [
-        456.99,
+        458.29,
         470.0,
-        466.01,
+        467.31,
         548.67
        ]
       },
@@ -770,14 +770,14 @@
     }
    ],
    "page_count": 1,
-   "layout_ms": 35.8,
+   "layout_ms": 35.2,
    "issues": 0,
    "fingerprints": [
-    "458f42c6ec151d8595bb72918fefb7c4"
+    "887420bf76fd937779b4ab28756464d6"
    ],
    "pdf": {
     "href": "/examples/cover/cover.pdf",
-    "bytes": 1170644
+    "bytes": 1170642
    },
    "json": {
     "href": "/examples/cover/cover.json",

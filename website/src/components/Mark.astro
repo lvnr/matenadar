@@ -2,34 +2,49 @@
 /**
  * The mark: Men (Մ), matenadar's initial in Armenian, drawn as geometry
  * rather than set from a font: two stems, a half-circle bowl and the arm at
- * the top right, one 14-unit stroke on a 100-unit grid. After it, where the
- * next letter would go, a cobalt block: the cursor of a page still being
- * set. It blinks when the brand is pointed at.
+ * the top right, one 14-unit stroke on a 100-unit grid. From the arm's end
+ * runs an editing handle, as a vector editor shows one on a selected path:
+ * a hairline out to a small square.
+ *
+ * The handle can be taken hold of: pulled, it bends the arm after it (the
+ * arm is a curve whose end follows the handle, as a path's does), and let
+ * go, it springs back. Held down, the letter gives a little, as type does
+ * under a thumb. A pull or a hold doesn't follow the link the mark sits in.
+ *
+ * Under 20px the hairline and the hollow square would fall apart, so small
+ * marks get a heavier bar and a solid square.
  */
 interface Props {
 	size?: number | string;
 	class?: string;
 	/** Accessible name; leave empty when the mark sits beside the wordmark. */
 	label?: string;
+	/** Whether the handle can be pulled. */
+	live?: boolean;
 }
-const { size = 32, class: className, label } = Astro.props;
+const { size = 32, class: className, label, live = true } = Astro.props;
 const dim = typeof size === 'number' ? `${size}px` : size;
-// The glyph's centreline: left stem, bowl, right stem, the arm (stopping
-// short of the block).
-const glyph = 'M22.5 14V58A21 21 0 0 0 64.5 58V21H78.5';
+const small = typeof size === 'number' && size < 20;
+// The glyph's centreline: left stem, bowl, right stem, the arm.
+const glyph = 'M22.5 14V58A21 21 0 0 0 64.5 58V21H78';
+const half = small ? 6 : 5;
 ---
 
 <svg
-	class:list={['mt-mark', className]}
-	viewBox="8 6 94 88"
+	class:list={['mt-mark', { 'mt-mark--small': small }, className]}
+	viewBox="8 6 100 88"
 	height={dim}
 	role={label ? 'img' : undefined}
 	aria-label={label || undefined}
 	aria-hidden={label ? undefined : 'true'}
 	focusable="false"
+	data-mark={live ? '' : undefined}
 >
-	<path class="mt-mark__glyph" d={glyph} fill="none" stroke-width="14" stroke-linejoin="miter"></path>
-	<rect class="mt-mark__block" x="82.5" y="14" width="14" height="14"></rect>
+	<g class="mt-mark__body">
+		<path class="mt-mark__glyph" d={glyph} fill="none" stroke-width="14" stroke-linejoin="miter"></path>
+		<path class="mt-mark__bar" d={`M78 21H${94 - half}`} fill="none"></path>
+		<rect class="mt-mark__handle" x={94 - half} y={21 - half} width={half * 2} height={half * 2}></rect>
+	</g>
 </svg>
 
 <style>
@@ -42,22 +57,232 @@ const glyph = 'M22.5 14V58A21 21 0 0 0 64.5 58V21H78.5';
 	.mt-mark__glyph {
 		stroke: currentColor;
 	}
-	.mt-mark__block {
+	.mt-mark__bar {
+		stroke: var(--mt-accent);
+		stroke-width: 2;
+	}
+	.mt-mark__handle {
+		fill: transparent;
+		stroke: var(--mt-accent);
+		stroke-width: 2.4;
+		transition: fill 0.2s;
+	}
+	.mt-mark--small .mt-mark__bar {
+		stroke-width: 3.5;
+	}
+	.mt-mark--small .mt-mark__handle {
+		fill: var(--mt-accent);
+		stroke: none;
+	}
+	/* Pointed at, the handle fills, as a vector editor marks the point under the pointer. */
+	:global(a:hover) > .mt-mark .mt-mark__handle,
+	:global(a:focus-visible) > .mt-mark .mt-mark__handle,
+	.mt-mark.is-held .mt-mark__handle {
 		fill: var(--mt-accent);
 	}
-	/* Pointed at, the block blinks twice, as a cursor waits. */
-	:global(a:hover) > .mt-mark .mt-mark__block,
-	:global(a:focus-visible) > .mt-mark .mt-mark__block {
-		animation: mt-blink 1.1s steps(1, end) 2;
+	.mt-mark.is-live {
+		touch-action: none;
+		cursor: grab;
 	}
-	@keyframes mt-blink {
-		50% {
-			opacity: 0;
-		}
-	}
-	@media (prefers-reduced-motion: reduce) {
-		:global(a:hover) > .mt-mark .mt-mark__block {
-			animation: none;
-		}
+	.mt-mark.is-live.is-held {
+		cursor: grabbing;
 	}
 </style>
+
+<script>
+	/*
+	 * The handle as a spring. Its offset from rest (in the mark's own units)
+	 * is pulled by the pointer, rubber-banded so it can't be torn off, and
+	 * let go it rings down; the arm's end is put on the line from the arm's
+	 * control point through the handle, so the bar stays tangent to the
+	 * curve. Holding still squashes the letter, which springs back as well.
+	 */
+	const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+	const fine = matchMedia('(hover: hover) and (pointer: fine)').matches;
+
+	const HEAD = 'M22.5 14V58A21 21 0 0 0 64.5 58V21';
+	const CX = 71.25; // the arm's control point: half way along it, on its line
+	const CY = 21;
+	const HX = 94; // the handle at rest
+	const HY = 21;
+	const BAR = 16; // arm's end to the handle's centre
+	const REACH = 38; // how far it can be pulled, in units
+	const HOLD_MS = 320;
+
+	function mount(svg: SVGSVGElement) {
+		const glyph = svg.querySelector<SVGPathElement>('.mt-mark__glyph');
+		const bar = svg.querySelector<SVGPathElement>('.mt-mark__bar');
+		const handle = svg.querySelector<SVGRectElement>('.mt-mark__handle');
+		const body = svg.querySelector<SVGGElement>('.mt-mark__body');
+		if (!glyph || !bar || !handle || !body) return;
+		const half = handle.width.baseVal.value / 2;
+		const link = svg.closest('a');
+		svg.classList.add('is-live');
+
+		// Offset and velocity of the handle; squash and its velocity.
+		let dx = 0;
+		let dy = 0;
+		let vx = 0;
+		let vy = 0;
+		let q = 0;
+		let vq = 0;
+		let held = false;
+		let pulling = false;
+		let squashing = false;
+		let raf = 0;
+		let last = 0;
+		let start = { x: 0, y: 0 };
+		let units = 1;
+		let holdTimer = 0;
+		let swallow = false;
+		let wiggled = 0;
+		let px = 0;
+		let py = 0;
+		let pt = 0;
+
+		function shape() {
+			const hx = HX + dx;
+			const hy = HY + dy;
+			let ux = hx - CX;
+			let uy = hy - CY;
+			const len = Math.hypot(ux, uy) || 1;
+			ux /= len;
+			uy /= len;
+			const l = Math.min(BAR, len * 0.7);
+			const ex = hx - ux * l;
+			const ey = hy - uy * l;
+			// The bar stops where it meets the square's edge.
+			const t = half / Math.max(Math.abs(ux), Math.abs(uy), 1e-3);
+			glyph!.setAttribute('d', `${HEAD}Q${CX} ${CY} ${ex.toFixed(2)} ${ey.toFixed(2)}`);
+			bar!.setAttribute('d', `M${ex.toFixed(2)} ${ey.toFixed(2)}L${(hx - ux * t).toFixed(2)} ${(hy - uy * t).toFixed(2)}`);
+			handle!.setAttribute('x', (hx - half).toFixed(2));
+			handle!.setAttribute('y', (hy - half).toFixed(2));
+			// Squashed from the foot of the bowl.
+			const sx = 1 + q * 0.55;
+			const sy = 1 - q;
+			body!.setAttribute('transform', q ? `translate(43.5 86) scale(${sx.toFixed(4)} ${sy.toFixed(4)}) translate(-43.5 -86)` : '');
+		}
+
+		function frame(now: number) {
+			raf = 0;
+			const dt = Math.min(0.032, last ? (now - last) / 1000 : 1 / 60);
+			last = now;
+			if (!pulling) {
+				const ax = -260 * dx - 11 * vx;
+				const ay = -260 * dy - 11 * vy;
+				vx += ax * dt;
+				vy += ay * dt;
+				dx += vx * dt;
+				dy += vy * dt;
+			}
+			const tq = squashing ? 0.13 : 0;
+			const aq = -340 * (q - tq) - 13 * vq;
+			vq += aq * dt;
+			q += vq * dt;
+			const resting = !pulling && !squashing && Math.abs(dx) + Math.abs(dy) + Math.abs(vx) + Math.abs(vy) < 0.02 && Math.abs(q) + Math.abs(vq) < 0.0005;
+			if (resting) {
+				dx = dy = vx = vy = q = vq = 0;
+				last = 0;
+				shape();
+				return;
+			}
+			shape();
+			raf = requestAnimationFrame(frame);
+		}
+		const run = () => {
+			if (!raf) raf = requestAnimationFrame(frame);
+		};
+
+		/** Pulled further, it gives less: never more than REACH from home. */
+		const rubber = (v: number) => (REACH * v) / (REACH + Math.abs(v));
+
+		svg.addEventListener('pointerdown', (e) => {
+			if (e.button !== 0) return;
+			e.preventDefault();
+			svg.setPointerCapture(e.pointerId);
+			held = true;
+			pulling = false;
+			swallow = false;
+			start = { x: e.clientX, y: e.clientY };
+			units = 88 / Math.max(1, svg.getBoundingClientRect().height);
+			px = e.clientX;
+			py = e.clientY;
+			pt = performance.now();
+			svg.classList.add('is-held');
+			holdTimer = window.setTimeout(() => {
+				if (!held || pulling) return;
+				squashing = true;
+				swallow = true;
+				run();
+			}, HOLD_MS);
+		});
+		svg.addEventListener('pointermove', (e) => {
+			if (!held) return;
+			const mx = e.clientX - start.x;
+			const my = e.clientY - start.y;
+			if (!pulling && Math.hypot(mx, my) > 3) {
+				pulling = true;
+				swallow = true;
+				squashing = false;
+				clearTimeout(holdTimer);
+			}
+			if (!pulling) return;
+			const ux = mx * units;
+			const uy = my * units;
+			const d = Math.hypot(ux, uy) || 1;
+			const r = rubber(d);
+			const now = performance.now();
+			const step = Math.max(8, now - pt) / 1000;
+			// The velocity it is let go with, in units a second.
+			vx = (((e.clientX - px) * units * r) / d) / step;
+			vy = (((e.clientY - py) * units * r) / d) / step;
+			px = e.clientX;
+			py = e.clientY;
+			pt = now;
+			dx = (ux / d) * r;
+			dy = (uy / d) * r;
+			run();
+		});
+		const release = () => {
+			if (!held) return;
+			held = false;
+			pulling = false;
+			squashing = false;
+			clearTimeout(holdTimer);
+			svg.classList.remove('is-held');
+			// A throw that is too quick would only flicker.
+			const speed = Math.hypot(vx, vy);
+			if (speed > 600) {
+				vx *= 600 / speed;
+				vy *= 600 / speed;
+			}
+			run();
+		};
+		svg.addEventListener('pointerup', release);
+		svg.addEventListener('pointercancel', release);
+		// A pull or a hold is play, not a visit.
+		svg.addEventListener(
+			'click',
+			(e) => {
+				if (!swallow) return;
+				swallow = false;
+				e.preventDefault();
+				e.stopPropagation();
+			},
+			true,
+		);
+		link?.addEventListener('dragstart', (e) => e.preventDefault());
+		// Pointed at, the handle bobs once, to say it can be moved.
+		if (fine)
+			(link ?? svg).addEventListener('pointerenter', () => {
+				const now = performance.now();
+				if (held || now - wiggled < 1400) return;
+				wiggled = now;
+				vy -= 70;
+				vx += 18;
+				run();
+			});
+	}
+
+	if (!reduced) for (const svg of document.querySelectorAll<SVGSVGElement>('svg[data-mark]')) mount(svg);
+</script>

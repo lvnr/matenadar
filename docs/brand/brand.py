@@ -36,16 +36,18 @@ FONTS = HERE.parent.parent / "website" / "examples" / "fonts"
 W, H = 960, 300  # points: 1280 × 400 px
 
 
-def mark(x, y, h, c, box="8 6 94 88"):
+def mark(x, y, h, c, box="8 6 100 88"):
     """The mark: Men (Մ), matenadar's initial in Armenian, drawn on a 100-unit
-    grid with a 14-unit stroke, and after it a rubric block, the cursor of a
-    page still being set (as website/src/components/Mark.astro). `box` is the
-    view box: snug for a lockup, square ("4 1 100 100") for the logo alone."""
+    grid with a 14-unit stroke, and from the end of its arm an editing handle
+    in the rubric, a hairline out to a small square (as
+    website/src/components/Mark.astro). `box` is the view box: snug for a
+    lockup, square ("8 0 100 100") for the logo alone."""
     bx, by, bw, bh = (float(v) for v in box.split())
     markup = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{box}">'
-        f'<path d="M22.5 14V58A21 21 0 0 0 64.5 58V21H78.5" fill="none" stroke="{c["ink"]}" stroke-width="14" stroke-linejoin="miter"/>'
-        f'<rect x="82.5" y="14" width="14" height="14" fill="{c["rubric"]}"/></svg>'
+        f'<path d="M22.5 14V58A21 21 0 0 0 64.5 58V21H78" fill="none" stroke="{c["ink"]}" stroke-width="14" stroke-linejoin="miter"/>'
+        f'<path d="M78 21H89" fill="none" stroke="{c["rubric"]}" stroke-width="2"/>'
+        f'<rect x="89" y="16" width="10" height="10" fill="none" stroke="{c["rubric"]}" stroke-width="2.4"/></svg>'
     )
     return [{"type": "svg", "x": x, "y": y, "w": h * bw / bh, "h": h, "markup": markup}]
 
@@ -144,7 +146,7 @@ def logo(c):
         "matenadar": "1",
         "meta": {"title": "matenadar", "author": "matenadar", "lang": "en-US"},
         "design": {"masters": {"art": {"width": size, "height": size, "margins": {"top": 0, "bottom": 0, "left": 0, "right": 0}}}},
-        "content": [{"type": "page", "id": "logo", "master": "art", "fill": "none", "elements": mark(0, 0, size, c, "4 1 100 100")}],
+        "content": [{"type": "page", "id": "logo", "master": "art", "fill": "none", "elements": mark(0, 0, size, c, "8 0 100 100")}],
     }
 
 

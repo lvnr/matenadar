@@ -156,15 +156,15 @@ p {
 	letter-spacing: -0.012em;
 	white-space: nowrap;
 }
-/* The mark, cut from one colour per part: the glyph in ink, the block in cobalt. */
+/* The mark, cut from one colour per part: the glyph in ink, its handle in cobalt. */
 .name::before {
 	content: '';
 	display: inline-block;
-	width: 0.85em;
+	width: 0.9em;
 	height: 0.8em;
-	margin-right: 0.28em;
+	margin-right: 0.26em;
 	vertical-align: -0.08em;
-	background: linear-gradient(90deg, currentColor 77%, var(--mt-accent) 77%);
+	background: linear-gradient(90deg, currentColor 70%, var(--mt-accent) 70%);
 	-webkit-mask: url(/mark.svg) center / contain no-repeat;
 	mask: url(/mark.svg) center / contain no-repeat;
 }
@@ -582,13 +582,27 @@ p {
 	width: min(47vw, 72vh, 700px);
 	aspect-ratio: 1;
 	touch-action: pan-y;
+	cursor: crosshair;
 }
+/* The glyph's dots and its water are drawn over the whole hero, so nothing
+   they do is cut off at the glyph's box. */
 .hero__canvas {
 	position: absolute;
 	inset: 0;
+	z-index: 0;
 	width: 100%;
 	height: 100%;
-	cursor: crosshair;
+	pointer-events: none;
+}
+/* Over the handle, and while it is pulled: a hand. */
+.hero.is-handle,
+.hero.is-handle .hero__glyph {
+	cursor: grab;
+}
+.hero.is-pulling,
+.hero.is-pulling * {
+	cursor: grabbing !important;
+	user-select: none;
 }
 .glabel {
 	position: absolute;
@@ -1162,9 +1176,13 @@ p {
 	cursor: default;
 }
 .ln.is-hot {
+	background: var(--mt-accent-soft);
+}
+.ln.is-picked {
 	background: var(--mt-accent-soft-2);
 }
-.ln.is-hot::after {
+.ln.is-hot::after,
+.ln.is-picked::after {
 	content: '';
 	position: absolute;
 	left: 44px;
@@ -1172,6 +1190,10 @@ p {
 	bottom: 0;
 	width: 2px;
 	background: var(--mt-accent);
+	opacity: 0.45;
+}
+.ln.is-picked::after {
+	opacity: 1;
 }
 .k {
 	color: var(--mt-code-key);
@@ -1418,8 +1440,28 @@ p {
 	z-index: 2;
 }
 .is-inspecting .box:hover b,
-.box.is-hot b {
+.box.is-hot b,
+.box.is-picked b {
 	opacity: 1;
+}
+/* Picked: held as a selection is in an editor, a handle at each corner. */
+.box.is-picked {
+	--h: 7px;
+	opacity: 1;
+	z-index: 3;
+	border: 1.5px solid var(--mt-accent);
+	background:
+		linear-gradient(var(--mt-accent), var(--mt-accent)) left top / var(--h) var(--h) no-repeat,
+		linear-gradient(var(--mt-accent), var(--mt-accent)) right top / var(--h) var(--h) no-repeat,
+		linear-gradient(var(--mt-accent), var(--mt-accent)) left bottom / var(--h) var(--h) no-repeat,
+		linear-gradient(var(--mt-accent), var(--mt-accent)) right bottom / var(--h) var(--h) no-repeat,
+		rgba(47, 69, 255, 0.1);
+	background-origin: border-box;
+}
+/* While one is picked, the others under the pointer only outline. */
+.has-pick .box.is-hot:not(.is-picked) {
+	background: transparent;
+	border-style: dashed;
 }
 
 /* The trim, inside a sheet that carries its own bleed. Its crop marks are
@@ -2260,29 +2302,6 @@ p {
 	overflow: clip;
 }
 
-/* Four halftone screens at the classic angles (cyan 15°, magenta 75°,
-   yellow 0°, black 45°): where they overlap they make a rosette. */
-.rosette {
-	position: absolute;
-	inset: 0;
-	z-index: -2;
-	pointer-events: none;
-	-webkit-mask-image: radial-gradient(ellipse 48% 56% at var(--rx, 50%) var(--ry, 62%), rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.36) 42%, transparent 74%);
-	mask-image: radial-gradient(ellipse 48% 56% at var(--rx, 50%) var(--ry, 62%), rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.36) 42%, transparent 74%);
-}
-.rosette__plate {
-	position: absolute;
-	left: -8%;
-	top: -8%;
-	width: 116%;
-	height: 116%;
-	transform-origin: 50% 62%;
-	mix-blend-mode: multiply;
-	will-change: transform;
-}
-[data-theme='dark'] .rosette__plate {
-	mix-blend-mode: screen;
-}
 .closing__title {
 	display: flex;
 	flex-direction: column;
@@ -2302,6 +2321,17 @@ p {
 .closing__line--serif {
 	padding-left: 9vw;
 	font-size: clamp(4.4rem, 14.6vw, 16rem);
+}
+/* Printed in four colours (halftone.ts): the plates are the line's
+   backgrounds, cut to its letters. The box reaches past the ascenders and
+   descenders so none of a letter falls outside the print. */
+.closing__line--serif.is-printed {
+	padding-block: 0.12em 0.26em;
+	margin-block: -0.12em -0.26em;
+	color: transparent;
+	background-repeat: no-repeat;
+	-webkit-background-clip: text;
+	background-clip: text;
 }
 .closing__body {
 	display: grid;
@@ -2458,15 +2488,20 @@ p {
 	color: var(--mt-fg);
 }
 
-/* The name as a specimen: screened ink, solid where the pointer is. */
+/* The name as a specimen, printed as a screen of dots. The light (guides.ts)
+   finds the dots and lights them, as it lights the lines above; under the
+   construction, which runs over it, and out of the way of the pointer (its
+   letters reach above their box, over the links). */
 .footword {
 	position: relative;
+	z-index: -2;
 	height: 0.82em;
 	font-size: 22vw;
 	font-weight: 560;
 	line-height: 1;
 	letter-spacing: -0.06em;
 	user-select: none;
+	pointer-events: none;
 }
 .footword span {
 	position: absolute;
@@ -2477,24 +2512,13 @@ p {
 }
 .footword__screen {
 	color: transparent;
-	/* The screen's pitch follows the size of the type, within reason. */
+	/* The screen's pitch follows the size of the type, within reason, in whole
+	   pixels so the light's dots land on the page's. */
 	background-image: radial-gradient(circle closest-side, var(--mt-fg) 62%, transparent 78%);
 	background-size: clamp(3.4px, 0.021em, 7px) clamp(3.4px, 0.021em, 7px);
+	background-size: round(clamp(3px, 0.021em, 7px), 1px) round(clamp(3px, 0.021em, 7px), 1px);
 	-webkit-background-clip: text;
 	background-clip: text;
-}
-.footword__ink {
-	color: var(--mt-fg);
-	text-shadow:
-		-0.008em 0 color-mix(in srgb, var(--mt-cyan) 55%, transparent),
-		0.008em 0 color-mix(in srgb, var(--mt-magenta) 50%, transparent);
-	-webkit-mask-image: radial-gradient(circle 15vw at var(--mx, -60vw) var(--my, -60vw), #000 20%, transparent 72%);
-	mask-image: radial-gradient(circle 15vw at var(--mx, -60vw) var(--my, -60vw), #000 20%, transparent 72%);
-	opacity: 0;
-	transition: opacity 0.45s;
-}
-.footword.is-lit .footword__ink {
-	opacity: 1;
 }
 
 /* ------------------------------------------------------------ motion */
@@ -2537,9 +2561,6 @@ p {
 	.marquee__track,
 	.wall__track {
 		animation: none;
-	}
-	.rosette__plate {
-		will-change: auto;
 	}
 }
 

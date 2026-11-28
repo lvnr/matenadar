@@ -25,55 +25,122 @@ function boxesOf(sheet: HTMLElement): Hit[] {
 		.sort((a, b) => (a.r[2] - a.r[0]) * (a.r[3] - a.r[1]) - (b.r[2] - b.r[0]) * (b.r[3] - b.r[1]));
 }
 
-/** Pointing, both ways, for one example. */
+/**
+ * Pointing, both ways, for one example. Pointing lights a box and its lines;
+ * a click picks one, which stays lit (and its lines come into view) while
+ * the pointer goes off to the JSON to change it. In the live editor the
+ * caret picks the element it is in, and a click on the page puts the caret
+ * there. A click on bare paper, anywhere outside the example, or Escape
+ * puts the pick down.
+ */
 function link(item: HTMLElement, reduced: boolean) {
 	const pre = item.querySelector<HTMLElement>('.code__pre');
+	const fine = matchMedia('(hover: hover) and (pointer: fine)').matches;
 	const cache = new WeakMap<HTMLElement, Hit[]>();
 	let hot = '';
-	const light = (id: string, scrollCode: boolean) => {
-		if (id === hot) return;
-		for (const el of item.querySelectorAll('.is-hot')) el.classList.remove('is-hot');
-		hot = id;
+	let picked = '';
+	let dwell = 0;
+
+	const mark = (cls: string, id: string) => {
+		for (const el of item.querySelectorAll('.' + cls)) el.classList.remove(cls);
 		if (!id) return;
 		const q = CSS.escape(id);
-		for (const el of item.querySelectorAll(`.box[data-id="${q}"], .ln[data-id="${q}"]`)) el.classList.add('is-hot');
-		const first = item.querySelector<HTMLElement>(`.ln[data-id="${q}"]`);
-		const scroller = item.querySelector<HTMLElement>('.code__edit:not([hidden])') ?? pre;
-		if (scrollCode && first && scroller) {
-			const top = first.offsetTop - scroller.clientHeight / 3;
-			const visible = first.offsetTop > scroller.scrollTop && first.offsetTop < scroller.scrollTop + scroller.clientHeight - 30;
-			if (!visible) scroller.scrollTo({ top, behavior: reduced ? 'auto' : 'smooth' });
-		}
+		for (const el of item.querySelectorAll(`.box[data-id="${q}"], .ln[data-id="${q}"]`)) el.classList.add(cls);
 	};
-	item.addEventListener('pointerover', (e) => {
-		const line = (e.target as HTMLElement).closest<HTMLElement>('.ln[data-id]');
-		if (line) light(line.dataset.id || '', false);
-	});
-	item.addEventListener('pointerleave', () => light('', false));
-	pre?.addEventListener('pointerleave', () => light('', false));
-	// The live editor points too: at the line under the pointer, or the one being typed.
-	item.addEventListener('ex:point', (e) => light((e as CustomEvent<{ id: string; scroll?: boolean }>).detail.id, !!(e as CustomEvent).detail.scroll));
-	item.addEventListener('ex:boxes', () => {
-		for (const s of item.querySelectorAll<HTMLElement>('.sheet')) cache.delete(s);
-		hot = '';
-	});
-	// From the page to the JSON: the innermost box under the pointer lights its
-	// lines and brings them into view.
-	item.addEventListener('pointermove', (e) => {
+	/** An element's first line, brought into view in the code if it is out of it. */
+	const reveal = (id: string) => {
+		const first = item.querySelector<HTMLElement>(`.ln[data-id="${CSS.escape(id)}"]`);
+		const scroller = item.querySelector<HTMLElement>('.code__edit:not([hidden])') ?? pre;
+		if (!first || !scroller) return;
+		const visible = first.offsetTop > scroller.scrollTop + 8 && first.offsetTop < scroller.scrollTop + scroller.clientHeight - 40;
+		if (!visible) scroller.scrollTo({ top: first.offsetTop - scroller.clientHeight / 3, behavior: reduced ? 'auto' : 'smooth' });
+	};
+	const light = (id: string) => {
+		clearTimeout(dwell);
+		if (id === hot) return;
+		hot = id;
+		mark('is-hot', id);
+	};
+	const pick = (id: string, o: { scroll?: boolean; caret?: boolean } = {}) => {
+		if (id !== picked) {
+			picked = id;
+			mark('is-picked', id);
+			item.classList.toggle('has-pick', !!id);
+		}
+		if (!id) return;
+		// The caret first (the editor brings it into view at once), then the line to a comfortable place.
+		if (o.caret) item.dispatchEvent(new CustomEvent('ex:caret', { detail: { id } }));
+		if (o.scroll !== false) reveal(id);
+	};
+
+	/** The innermost box under a pointer on a sheet. */
+	const hitAt = (e: PointerEvent | MouseEvent) => {
 		const sheet = (e.target as HTMLElement).closest<HTMLElement>('.sheet');
-		if (!sheet) return;
+		if (!sheet) return null;
 		let boxes = cache.get(sheet);
 		if (!boxes) cache.set(sheet, (boxes = boxesOf(sheet)));
-		if (!boxes.length) return;
 		const rect = sheet.getBoundingClientRect();
 		const u = (e.clientX - rect.left) / rect.width;
 		const v = (e.clientY - rect.top) / rect.height;
-		const hit = boxes.find((b) => u >= b.r[0] && u <= b.r[2] && v >= b.r[1] && v <= b.r[3]);
-		light(hit ? hit.id : '', true);
+		return { sheet, hit: boxes.find((b) => u >= b.r[0] && u <= b.r[2] && v >= b.r[1] && v <= b.r[3]) ?? null };
+	};
+
+	// From the code: a line lights its element; a click on it (not in the editor, where the caret speaks) picks it.
+	item.addEventListener('pointerover', (e) => {
+		const line = (e.target as HTMLElement).closest<HTMLElement>('.ln[data-id]');
+		if (line) light(line.dataset.id || '');
+	});
+	pre?.addEventListener('pointerleave', () => light(''));
+	pre?.addEventListener('click', (e) => {
+		const line = (e.target as HTMLElement).closest<HTMLElement>('.ln[data-id]');
+		if (line) pick(line.dataset.id || '', { scroll: false });
+	});
+	// The live editor points too: at the line under the pointer, and picks with the caret.
+	item.addEventListener('ex:point', (e) => light((e as CustomEvent<{ id: string }>).detail.id));
+	item.addEventListener('ex:pick', (e) => {
+		const id = (e as CustomEvent<{ id: string }>).detail.id;
+		if (id) pick(id, { scroll: false });
+	});
+	// Boxes and lines made again under the pointer (the live editor): light them again.
+	const again = () => {
+		mark('is-hot', hot);
+		mark('is-picked', picked);
+	};
+	item.addEventListener('ex:lines', again);
+	item.addEventListener('ex:boxes', () => {
+		for (const s of item.querySelectorAll<HTMLElement>('.sheet')) cache.delete(s);
+		again();
+	});
+
+	// From the page: the box under the pointer lights; resting on one with
+	// nothing picked brings its lines into view; a click picks it.
+	item.addEventListener('pointermove', (e) => {
+		const at = hitAt(e);
+		if (!at) return;
+		const id = at.hit?.id ?? '';
+		if (id === hot) return;
+		light(id);
+		if (id && !picked) dwell = window.setTimeout(() => hot === id && reveal(id), 420);
 	});
 	item.addEventListener('pointerout', (e) => {
 		const from = (e.target as HTMLElement).closest('.sheet');
-		if (from && !from.contains(e.relatedTarget as Node)) light('', false);
+		if (from && !from.contains(e.relatedTarget as Node)) light('');
+	});
+	item.addEventListener('click', (e) => {
+		const at = hitAt(e);
+		if (at) {
+			pick(at.hit?.id ?? '', { caret: fine && item.classList.contains('is-live') });
+			return;
+		}
+		// Bare stage round the paper: put the pick down too.
+		if ((e.target as HTMLElement).closest('.ex__result') && !(e.target as HTMLElement).closest('button, a')) pick('');
+	});
+	document.addEventListener('pointerdown', (e) => {
+		if (!picked || item.hidden) return;
+		if (!item.contains(e.target as Node)) pick('');
+	});
+	document.addEventListener('keydown', (e) => {
+		if (e.key === 'Escape' && picked && !item.hidden) pick('');
 	});
 	for (const sheet of item.querySelectorAll<HTMLElement>('.sheet')) if (sheet.querySelector('.box')) sheet.classList.add('is-pointable');
 

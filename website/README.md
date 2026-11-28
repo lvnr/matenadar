@@ -35,9 +35,14 @@ npm run deploy    # build, the 3D desk into dist/fancy/, then `wrangler deploy`
   `examples/` (fonts under names without brackets) rather than keeping copies
   in `public/`. The book's pages are not editable: its faces are licensed.
 - **The light:** `src/scripts/guides.ts` draws the construction lines and the
-  pointer's light through them (and through the hero's screen and the big
-  words); `src/scripts/light-hot.ts` adds its HDR core on screens that show
-  more than paper white.
+  pointer's light through them (and through the hero's screen, the big words
+  and the dots of the wordmark at the foot); `src/scripts/light-hot.ts` adds
+  its HDR core on screens that show more than paper white.
+- **The mark:** `src/components/Mark.astro` draws the Մ with its editing
+  handle, which can be pulled (it bends the arm and springs back) and held;
+  `docs/brand/brand.py` typesets the README's banner and logo from the same
+  geometry, and `public/favicon.svg` and `public/mark.svg` carry the small
+  size's heavier handle.
 - **Content:** the docs are in `src/content/docs/docs/`, distilled from
   `docs/model.md`, `crates/matenadar/src/{main,serve,lib}.rs` and
   `crates/matenadar-wasm/js/matenadar.d.ts`. Keep them in step with those files.
@@ -46,7 +51,9 @@ npm run deploy    # build, the 3D desk into dist/fancy/, then `wrangler deploy`
   (the docs); `ec.config.mjs` themes the code blocks with the same colours.
   Instrument Sans, Instrument Serif and JetBrains Mono are self-hosted
   through Fontsource. The front page's motion uses [Motion](https://motion.dev);
-  its Մ is drawn on a canvas by `src/scripts/glyph.ts`.
+  its Մ is drawn on a canvas over the whole hero by `src/scripts/glyph.ts`
+  (its handle pulls, a press drops ripples), and the closing's second line is
+  printed in four colours by `src/scripts/halftone.ts`.
 - **The 3D desk:** `scripts/fancy.sh` builds
   [matenadar-site](https://github.com/lvnr/matenadar-site) (a checkout at
   `FANCY_SRC`, by default `~/projects/matenadar-site`) with `--base /fancy/`

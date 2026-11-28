@@ -174,7 +174,7 @@
           "text": "INES ALBRECHT"
         },
         {
-          "type": "lettering", "id": "spine-title", "x": 471.4,
+          "type": "lettering", "id": "spine-title", "x": 476.0,
           "y": 44, "text": "Moonflower Hours", "font": "Fraunces",
           "italic": true, "weight": 560, "size": 19,
           "color": "cream",
@@ -182,7 +182,7 @@
           "rotate": 90, "origin": "top-left"
         },
         {
-          "type": "text", "id": "spine-author", "x": 467.2,
+          "type": "text", "id": "spine-author", "x": 468.5,
           "y": 470, "w": 130, "rotate": 90, "origin": "top-left",
           "style": "spine-author", "text": "INES ALBRECHT"
         },

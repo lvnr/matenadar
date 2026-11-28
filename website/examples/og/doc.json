@@ -79,12 +79,12 @@
           "y2": 584, "stroke": {"width": 0.75, "color": "mark"}
         },
         {
-          "type": "svg", "id": "mark", "x": 70, "y": 68, "w": 33.11,
+          "type": "svg", "id": "mark", "x": 70, "y": 68, "w": 35.23,
           "h": 31,
-          "markup": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"8 6 94 88\"><path d=\"M22.5 14V58A21 21 0 0 0 64.5 58V21H78.5\" fill=\"none\" stroke=\"#0b0b0d\" stroke-width=\"14\" stroke-linejoin=\"miter\"/><rect x=\"82.5\" y=\"14\" width=\"14\" height=\"14\" fill=\"#2f45ff\"/></svg>"
+          "markup": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"8 6 100 88\"><path d=\"M22.5 14V58A21 21 0 0 0 64.5 58V21H78\" fill=\"none\" stroke=\"#0b0b0d\" stroke-width=\"14\" stroke-linejoin=\"miter\"/><path d=\"M78 21H89\" fill=\"none\" stroke=\"#2f45ff\" stroke-width=\"2\"/><rect x=\"89\" y=\"16\" width=\"10\" height=\"10\" fill=\"none\" stroke=\"#2f45ff\" stroke-width=\"2.4\"/></svg>"
         },
         {
-          "type": "text", "id": "name", "x": 112, "y": 70, "w": 300,
+          "type": "text", "id": "name", "x": 113, "y": 70, "w": 300,
           "style": "name", "text": "matenadar"
         },
         {

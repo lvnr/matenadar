@@ -1,19 +1,19 @@
 /**
  * The landing page's behaviour: theme, header, install tabs, copying, the
- * hero's glyph (glyph.ts), the construction layer and its light (guides.ts),
- * motion on arrival and on scroll, the examples (examples.ts, live.ts), the
- * poster set one element at a time (build.ts), the runtimes, the screens
- * behind the closing and the wordmark at the foot. Motion is the `motion`
- * library's DOM API.
+ * hero's glyph (glyph.ts), the construction layer and its light (guides.ts,
+ * which also lights the wordmark at the foot), motion on arrival and on
+ * scroll, the examples (examples.ts, live.ts), the poster set one element at
+ * a time (build.ts), the runtimes and the closing's line printed in four
+ * colours (halftone.ts). Motion is the `motion` library's DOM API.
  */
 import { animate, inView, scroll, stagger } from 'motion';
 import { mountBuild } from './build';
 import { mountExamples, press } from './examples';
 import { mountGlyph } from './glyph';
 import { mountGuides } from './guides';
+import { mountHalftone } from './halftone';
 
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-const fine = matchMedia('(hover: hover) and (pointer: fine)').matches;
 const ease = [0.22, 1, 0.36, 1] as const;
 const $ = <T extends Element = HTMLElement>(s: string, root: ParentNode = document) => root.querySelector<T>(s);
 const $$ = <T extends Element = HTMLElement>(s: string, root: ParentNode = document) => [...root.querySelectorAll<T>(s)];
@@ -96,21 +96,22 @@ document.addEventListener('click', async (e) => {
 // ------------------------------------------------------------------ hero
 
 const glyph = $('[data-glyph]');
-const canvas = $<HTMLCanvasElement>('canvas', glyph || document);
+const canvas = $<HTMLCanvasElement>('[data-glyph-canvas]');
 const readout = $('[data-readout-text]');
 const restText = readout?.textContent || '';
-if (canvas) {
+if (canvas && glyph) {
 	mountGlyph(canvas, {
+		box: glyph,
 		reduced,
-		area: glyph?.closest('section'),
-		onPoint(x, y, part) {
+		area: glyph.closest('section'),
+		onPoint(x, y, what) {
 			if (!readout) return;
 			if (Number.isNaN(x)) {
 				readout.textContent = restText;
 				return;
 			}
 			const xy = `x ${x.toFixed(1)}  y ${y.toFixed(1)}`;
-			readout.textContent = part ? `${xy}  →  ${part}` : xy;
+			readout.textContent = what ? `${xy}  →  ${what}` : xy;
 		},
 	});
 }
@@ -252,56 +253,8 @@ if (runtimes) {
 	});
 }
 
-// ------------------------------------------------------------------ the closing's screens
+// ------------------------------------------------------------------ the closing's print
 
-// Four screens at the classic angles make a rosette; the pointer turns them
-// by a degree or two against each other, and the moiré moves.
-const rosette = $('[data-rosette]');
-if (rosette && fine && !reduced) {
-	const section = rosette.closest<HTMLElement>('section')!;
-	const plates = $$('.rosette__plate', rosette);
-	const turn = [
-		[1.6, 0.5],
-		[-1.2, 0.8],
-		[0.6, -1.4],
-		[-0.7, -0.9],
-	];
-	let tx = 0;
-	let ty = 0;
-	let x = 0;
-	let y = 0;
-	let raf = 0;
-	const tick = () => {
-		x += (tx - x) * 0.07;
-		y += (ty - y) * 0.07;
-		plates.forEach((p, i) => (p.style.transform = `rotate(${(x * turn[i][0] + y * turn[i][1]).toFixed(3)}deg)`));
-		rosette.style.setProperty('--rx', `${50 + x * 18}%`);
-		rosette.style.setProperty('--ry', `${62 + y * 14}%`);
-		raf = Math.abs(tx - x) + Math.abs(ty - y) > 0.0008 ? requestAnimationFrame(tick) : 0;
-	};
-	section.addEventListener('pointermove', (e) => {
-		const r = section.getBoundingClientRect();
-		tx = (e.clientX - r.left) / r.width - 0.5;
-		ty = (e.clientY - r.top) / r.height - 0.5;
-		if (!raf) raf = requestAnimationFrame(tick);
-	});
-	section.addEventListener('pointerleave', () => {
-		tx = ty = 0;
-		if (!raf) raf = requestAnimationFrame(tick);
-	});
-}
-
-// ------------------------------------------------------------------ the wordmark at the foot
-
-// Screened, until the pointer passes over it: there the ink is solid.
-const footword = $('[data-footword]');
-if (footword && fine) {
-	const footer = footword.closest<HTMLElement>('footer')!;
-	footer.addEventListener('pointermove', (e) => {
-		const r = footword.getBoundingClientRect();
-		footword.style.setProperty('--mx', `${e.clientX - r.left}px`);
-		footword.style.setProperty('--my', `${e.clientY - r.top}px`);
-		footword.classList.add('is-lit');
-	});
-	footer.addEventListener('pointerleave', () => footword.classList.remove('is-lit'));
-}
+// The closing's second line, printed in four colours (halftone.ts).
+const printed = $('[data-halftone]');
+if (printed) mountHalftone(printed, { reduced });

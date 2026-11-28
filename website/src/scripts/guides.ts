@@ -47,6 +47,14 @@ interface Label {
 	rotate: number;
 }
 
+/** A word set in a screen of dots (the footer's name): its letters, and the screen's pitch, dot and origin. */
+interface Screened extends Word {
+	pitch: number;
+	r: number;
+	ox: number;
+	oy: number;
+}
+
 /** A screen of dots (the hero's paper), and the fade its CSS mask gives it. */
 interface Screen {
 	x: number;
@@ -70,6 +78,8 @@ interface Light {
 	on: boolean;
 	/** Screens' dot tiles, made for this canvas. */
 	tiles: Map<string, CanvasPattern>;
+	/** Where a screened word is cut out before it joins the ground. */
+	scratch: HTMLCanvasElement | null;
 }
 
 interface Layer {
@@ -90,6 +100,7 @@ interface Layer {
 	nodes: Path2D;
 	labels: Label[];
 	words: Word[];
+	screened: Screened[];
 	screens: Screen[];
 	marks: number;
 	keyed: Map<string, string[]>;
@@ -262,6 +273,38 @@ function pen(L: Layer) {
 		mk('path', { d, class: cls }, o);
 		if (o.light !== false) lit(new Path2D(d));
 	};
+	/**
+	 * A big word's letters, each where the page set it (so kerning and
+	 * tracking come along), measured with its carrier's transform taken off.
+	 * Letters inside an <i> (separators) are left out.
+	 */
+	const measure = (el: HTMLElement, carrier: HTMLElement): Word | null => {
+		const cs = getComputedStyle(el);
+		if (cs.display === 'none') return null;
+		const m = metrics(cs);
+		const lr = L.el.getBoundingClientRect();
+		// The layer's coordinates start inside its border, as its SVG's do.
+		const ox = lr.left + L.el.clientLeft;
+		const oy = lr.top + L.el.clientTop;
+		const rest = shift(carrier);
+		const glyphs: Word['glyphs'] = [];
+		const range = document.createRange();
+		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+		for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+			if (n.parentElement?.closest('i')) continue;
+			const text = n.data;
+			for (let i = 0; i < text.length; i++) {
+				const ch = text[i];
+				if (/\s/.test(ch)) continue;
+				range.setStart(n, i);
+				range.setEnd(n, i + 1);
+				const r = range.getBoundingClientRect();
+				if (!r.width) continue;
+				glyphs.push({ ch, x: r.left - ox - rest[0], y: r.top - oy - rest[1] + m.asc });
+			}
+		}
+		return glyphs.length ? { carrier, font: fontOf(cs), size: parseFloat(cs.fontSize), glyphs } : null;
+	};
 	return {
 		poly,
 		line,
@@ -320,38 +363,25 @@ function pen(L: Layer) {
 			path(`M${x - 4} ${crisp(y1)}H${x + 4}M${x - 4} ${crisp(y2)}H${x + 4}`, 'g-tick');
 			this.label(x + 3.5, mid, text, 'middle', -90);
 		},
-		/**
-		 * A big word's outline, for the light: each letter where the page set it
-		 * (so kerning and tracking come along), measured with its carrier's
-		 * transform taken off. Letters inside an <i> (separators) are left out.
-		 */
+		/** A big word's outline, for the light. */
 		word(el: HTMLElement, carrier: HTMLElement) {
+			const w = measure(el, carrier);
+			if (!w) return;
+			L.words.push(w);
+			L.marks++;
+		},
+		/**
+		 * A word printed as a screen of dots (its CSS background, clipped to the
+		 * text), for the light: its letters filled with the same dots, so the
+		 * light finds the dots the page shows.
+		 */
+		screened(el: HTMLElement) {
+			const w = measure(el, el);
+			if (!w) return;
 			const cs = getComputedStyle(el);
-			if (cs.display === 'none') return;
-			const m = metrics(cs);
-			const lr = L.el.getBoundingClientRect();
-			// The layer's coordinates start inside its border, as its SVG's do.
-			const ox = lr.left + L.el.clientLeft;
-			const oy = lr.top + L.el.clientTop;
-			const rest = shift(carrier);
-			const glyphs: Word['glyphs'] = [];
-			const range = document.createRange();
-			const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-			for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
-				if (n.parentElement?.closest('i')) continue;
-				const text = n.data;
-				for (let i = 0; i < text.length; i++) {
-					const ch = text[i];
-					if (/\s/.test(ch)) continue;
-					range.setStart(n, i);
-					range.setEnd(n, i + 1);
-					const r = range.getBoundingClientRect();
-					if (!r.width) continue;
-					glyphs.push({ ch, x: r.left - ox - rest[0], y: r.top - oy - rest[1] + m.asc });
-				}
-			}
-			if (!glyphs.length) return;
-			L.words.push({ carrier, font: fontOf(cs), size: parseFloat(cs.fontSize), glyphs });
+			const pitch = parseFloat(cs.backgroundSize) || 6;
+			const b = offsetBox(el, L.el);
+			L.screened.push({ ...w, pitch, r: pitch * 0.36, ox: b.x, oy: b.y });
 			L.marks++;
 		},
 		screen(s: Screen) {
@@ -479,7 +509,7 @@ const builders: Record<string, (L: Layer, p: Pen) => void> = {
 	 * The glyph's construction, run out to the edges of the sheet and drawn
 	 * in order as the page arrives: across at its cap height and the foot of
 	 * its bowl, down its stems, then the bowl's centre lines, its rings, the
-	 * cursor's axis and the points they pin.
+	 * handle's axis and the points they pin.
 	 */
 	hero(L, p) {
 		const r = rails();
@@ -514,14 +544,13 @@ const builders: Record<string, (L: Layer, p: Pen) => void> = {
 		p.circle(X(43.5), Y(58), 14 * k, `${c} g-ring`, { seq: 1100, dur: 1100 });
 		p.circle(X(43.5), Y(58), 21 * k, `${c} g-ring g-dash`, { seq: 1220, dur: 900 });
 		p.line(X(43.5), Y(58), X(43.5 + 21 * Math.SQRT1_2), Y(58 + 21 * Math.SQRT1_2), c, { seq: 1300, dur: 600 });
-		// The cursor: its axis and its square, a beat after the rest.
-		p.line(X(89.5), Y(2), X(89.5), Y(40), `${c} g-dash`, { seq: 1400, dur: 700 });
+		// The handle's axis, a beat after the rest (the handle itself is the glyph's to draw).
+		p.line(X(94), Y(2), X(94), Y(40), `${c} g-dash`, { seq: 1400, dur: 700 });
 		const pins: Pt[] = [
 			[22.5, 14],
 			[22.5, 58],
 			[64.5, 58],
 			[64.5, 21],
-			[78.5, 21],
 			[43.5, 86],
 		];
 		pins.forEach(([u, v], i) => p.node(X(u), Y(v), 5, { seq: 1500 + i * 70, dur: 400 }));
@@ -699,9 +728,10 @@ const builders: Record<string, (L: Layer, p: Pen) => void> = {
 			const s = offsetBox(slug, L.el);
 			p.line(r ? r[0] : 0, s.y, r ? r[1] : L.width, s.y);
 		}
-		// The wordmark set on its lines, as a specimen sheet would show it.
+		// The wordmark set on its lines, as a specimen sheet would show it; the light finds its dots.
 		const word = L.el.querySelector<HTMLElement>('.footword__screen');
 		if (word) {
+			p.screened(word);
 			const ls = lines(word, L.el);
 			const l = ls[0];
 			if (l) {
@@ -778,6 +808,7 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 			nodes: new Path2D(),
 			labels: [],
 			words: [],
+			screened: [],
 			screens: [],
 			marks: 0,
 			keyed: new Map(),
@@ -792,6 +823,7 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 		L.nodes = new Path2D();
 		L.labels = [];
 		L.words = [];
+		L.screened = [];
 		L.screens = [];
 		L.marks = 0;
 		L.keyed = new Map();
@@ -888,7 +920,7 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 		canvas.setAttribute('aria-hidden', 'true');
 		L.el.append(canvas);
 		const ctx = canvas.getContext('2d')!;
-		const lt: Light = { canvas, ctx, hot: null, side: 0, dpr: 0, at: '', on: true, tiles: new Map() };
+		const lt: Light = { canvas, ctx, hot: null, side: 0, dpr: 0, at: '', on: true, tiles: new Map(), scratch: null };
 		if (hdr.matches || asked) {
 			lt.hot = new Hot(L.el, kick);
 		}
@@ -902,9 +934,9 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 		lt.hot?.hide();
 	}
 
-	/** The dots of a screen, one tile at device resolution. */
-	function tile(lt: Light, pitch: number, r: number) {
-		const key = `${pitch}/${r}/${dpr}`;
+	/** The dots of a screen, one tile at device resolution, for a context (the light's own, or its scratch). */
+	function tile(lt: Light, pitch: number, r: number, on: CanvasRenderingContext2D = lt.ctx) {
+		const key = `${pitch}/${r}/${dpr}/${on === lt.ctx ? 'l' : 's'}`;
 		let pat = lt.tiles.get(key);
 		if (!pat) {
 			const n = Math.max(4, Math.round(pitch * dpr));
@@ -915,7 +947,7 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 			tc.beginPath();
 			tc.arc(n / 2, n / 2, (r * n) / pitch, 0, TAU);
 			tc.fill();
-			pat = lt.ctx.createPattern(t, 'repeat')!;
+			pat = on.createPattern(t, 'repeat')!;
 			lt.tiles.set(key, pat);
 		}
 		return pat;
@@ -1038,6 +1070,37 @@ export function mountGuides({ reduced }: { reduced: boolean }): Guides {
 				if (gx < x0 - w.size || gx > x1 + w.size * 0.2 || gy < y0 - w.size * 0.4 || gy > y1 + w.size) continue;
 				c.strokeText(g.ch, gx, gy);
 			}
+		}
+		// Words printed as screens: their dots, cut out to their letters on the
+		// scratch canvas (the same size and place as the light's), then added.
+		for (const sw of L.screened) {
+			const near = sw.glyphs.filter((g) => g.x < x1 + 8 && g.x + sw.size > x0 - 8 && g.y - sw.size < y1 && g.y + sw.size * 0.3 > y0);
+			if (!near.length) continue;
+			const s = (lt.scratch ??= document.createElement('canvas'));
+			if (s.width !== lt.canvas.width || s.height !== lt.canvas.height) {
+				s.width = lt.canvas.width;
+				s.height = lt.canvas.height;
+			}
+			const sc = s.getContext('2d')!;
+			sc.setTransform(1, 0, 0, 1, 0, 0);
+			sc.globalCompositeOperation = 'source-over';
+			sc.clearRect(0, 0, s.width, s.height);
+			sc.setTransform(dpr, 0, 0, dpr, -bx * dpr, -by * dpr);
+			sc.font = sw.font;
+			sc.textAlign = 'left';
+			sc.textBaseline = 'alphabetic';
+			sc.fillStyle = '#fff';
+			for (const g of near) sc.fillText(g.ch, g.x, g.y);
+			sc.globalCompositeOperation = 'source-in';
+			const pat = tile(lt, sw.pitch, sw.r, sc);
+			const n = Math.max(4, Math.round(sw.pitch * dpr));
+			pat.setTransform(new DOMMatrix().translate(sw.ox, sw.oy).scale(sw.pitch / n));
+			sc.fillStyle = pat;
+			sc.fillRect(x0, y0, side, side);
+			c.save();
+			c.setTransform(1, 0, 0, 1, 0, 0);
+			c.drawImage(s, 0, 0);
+			c.restore();
 		}
 		// The HDR core sees the same ground.
 		lt.hot?.mask(lt.canvas);

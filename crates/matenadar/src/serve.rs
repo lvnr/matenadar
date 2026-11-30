@@ -97,7 +97,9 @@ impl State {
     /// Returns a mutable reference to the active editor, detaching from the
     /// read-only LRU cache first so mutations never corrupt cached layouts.
     fn editor_mut_for_edit(&mut self) -> Result<&mut Editor> {
-        if let Active::Cached(key) = std::mem::replace(&mut self.active, Active::None) {
+        if matches!(&self.active, Active::Cached(_))
+            && let Active::Cached(key) = std::mem::replace(&mut self.active, Active::None)
+        {
             self.cache_order.retain(|k| k != &key);
             if let Some(ed) = self.cache.remove(&key) {
                 self.active = Active::Owned(ed);
@@ -756,4 +758,83 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_doc() -> Value {
+        json!({
+            "matenadar": "1",
+            "meta": { "title": "Serve Apply Test" },
+            "design": {
+                "masters": {
+                    "body": {
+                        "width": "6in",
+                        "height": "9in",
+                        "margins": { "top": "0.75in", "bottom": "0.75in", "inside": "0.75in", "outside": "0.75in" }
+                    }
+                }
+            },
+            "content": [
+                {
+                    "type": "section",
+                    "id": "s1",
+                    "master": "body",
+                    "flow": [
+                        { "type": "p", "id": "p1", "text": "Hello world." }
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn apply_preserves_owned_and_detaches_cached_sessions() {
+        let mut state = State::new();
+        // 1. Owned (uncached) session: valid edit + rejected edit both preserve the active session.
+        let opened = handle(&mut state, "open", &json!({ "doc": sample_doc(), "system_fonts": false, "embedded_fonts": false })).expect("open owned");
+        assert_eq!(opened["pages"], 1);
+
+        let applied = handle(
+            &mut state,
+            "apply",
+            &json!({ "ops": [{ "op": "set", "id": "p1", "path": "/text", "value": "Updated text." }] }),
+        )
+        .expect("apply on owned session");
+        assert!(applied.is_object());
+
+        // Rejected edit must fail cleanly without dropping the owned session!
+        let refused = handle(
+            &mut state,
+            "apply",
+            &json!({ "ops": [{ "op": "set", "id": "nonexistent", "path": "/text", "value": "Nope." }] }),
+        );
+        assert!(refused.is_err());
+
+        let doc = handle(&mut state, "document", &json!({})).expect("document still active after rejected apply");
+        assert_eq!(doc["content"][0]["flow"][0]["text"], "Updated text.");
+
+        // 2. Cached session: apply detaches from LRU cache without corrupting cache_key or losing session.
+        let cached = handle(
+            &mut state,
+            "open",
+            &json!({ "doc": sample_doc(), "cache_key": "k1", "system_fonts": false, "embedded_fonts": false }),
+        )
+        .expect("open cached");
+        assert_eq!(cached["cache_hit"], false);
+        assert!(state.cache.contains_key("k1"));
+
+        handle(
+            &mut state,
+            "apply",
+            &json!({ "ops": [{ "op": "set", "id": "p1", "path": "/text", "value": "Detached." }] }),
+        )
+        .expect("apply detaches cached session");
+        assert!(!state.cache.contains_key("k1"));
+
+        let doc2 = handle(&mut state, "document", &json!({})).expect("detached document active");
+        assert_eq!(doc2["content"][0]["flow"][0]["text"], "Detached.");
+    }
 }

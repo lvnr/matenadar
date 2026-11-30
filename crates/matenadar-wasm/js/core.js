@@ -155,6 +155,8 @@ export function createMatenadar(io, defaultWasmUrl) {
       if (options.timestamp !== undefined) params.timestamp = options.timestamp;
       const maxPpi = options.max_ppi ?? options.maxPpi;
       if (maxPpi !== undefined) params.max_ppi = maxPpi;
+      const jpegQuality = options.jpeg_quality ?? options.jpegQuality;
+      if (jpegQuality !== undefined) params.jpeg_quality = jpegQuality;
       if (options.attachments !== undefined) {
         params.attachments = options.attachments.map((att) => {
           const item = { name: att.name };

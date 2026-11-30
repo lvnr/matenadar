@@ -326,42 +326,77 @@ fn list(pages: &BTreeSet<usize>) -> String {
 }
 
 fn design_families(s: &Session) -> BTreeSet<String> {
-    let d = &s.document().design;
-    let mut out = BTreeSet::new();
-    let mut add = |t: &matenadar_model::TextStyle| {
-        if let Some(f) = &t.font {
-            for fam in f.families() {
-                match d.fonts.get(fam) {
-                    Some(named) => out.extend(named.families().into_iter().map(|x| x.to_lowercase())),
-                    None => {
-                        out.insert(fam.to_lowercase());
-                    }
+    let doc = s.document();
+    let d = &doc.design;
+    let out = std::cell::RefCell::new(BTreeSet::new());
+    let add_stack = |f: &matenadar_model::style::FontStack| {
+        let mut set = out.borrow_mut();
+        for fam in f.families() {
+            match d.fonts.get(fam) {
+                Some(named) => set.extend(named.families().into_iter().map(|x| x.to_lowercase())),
+                None => {
+                    set.insert(fam.to_lowercase());
                 }
             }
         }
     };
-    add(&d.base.text);
-    for st in d.styles.values() {
-        add(&st.text);
-    }
-    for sp in d.spans.values() {
-        add(sp);
-    }
     for stack in d.fonts.values() {
+        let mut set = out.borrow_mut();
         for f in stack.families() {
-            out.insert(f.to_lowercase());
+            set.insert(f.to_lowercase());
         }
     }
-    // Inline overrides anywhere in the document.
-    let text = serde_json::to_string(s.document()).unwrap_or_default();
-    for (i, _) in text.match_indices("\"font\":") {
-        let rest = &text[i + 7..];
-        if let Some(v) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) {
-            out.insert(v.to_lowercase());
-        } else if let Some(arr) = rest.strip_prefix('[').and_then(|r| r.split(']').next()) {
-            for v in arr.split(',') {
-                out.insert(v.trim().trim_matches('"').to_lowercase());
+    matenadar_model::walk::visit_styles(
+        doc,
+        &mut |st| {
+            if let Some(dc) = &st.drop_cap
+                && let Some(f) = &dc.font
+            {
+                add_stack(f);
             }
+        },
+        &mut |t| {
+            if let Some(f) = &t.font {
+                add_stack(f);
+            }
+        },
+    );
+    let mut out = out.into_inner();
+    // Component templates hold raw JSON; scan them if any exist.
+    fn scan_component_fonts(v: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    if k == "font" {
+                        match child {
+                            serde_json::Value::String(s) => {
+                                out.insert(s.to_lowercase());
+                            }
+                            serde_json::Value::Array(arr) => {
+                                for item in arr {
+                                    if let Some(s) = item.as_str() {
+                                        out.insert(s.to_lowercase());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        scan_component_fonts(child, out);
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    scan_component_fonts(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for comp in doc.design.components.values() {
+        for v in comp.elements.iter().chain(comp.blocks.iter()) {
+            scan_component_fonts(v, &mut out);
         }
     }
     out

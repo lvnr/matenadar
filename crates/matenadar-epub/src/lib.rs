@@ -167,9 +167,31 @@ pub fn build_from(session: &Session, paths: &Paths, fonts: Arc<Fonts>, opts: &Op
                     }
                 }
             }
-            for page in 1..=session.page_count() {
-                let drop: Option<&dyn Fn(&typst::text::TextItem) -> bool> = if opts.live_text { Some(&live::live) } else { None };
-                let (data, (w, h)) = page_jpeg(session, page, opts.dpi, drop)?;
+            let rendered: Vec<(usize, Vec<u8>, (u32, u32))> = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use rayon::prelude::*;
+                    (1..=session.page_count())
+                        .into_par_iter()
+                        .map(|page| {
+                            let drop: Option<&dyn Fn(&typst::text::TextItem) -> bool> = if opts.live_text { Some(&live::live) } else { None };
+                            let (data, size) = page_jpeg(session, page, opts.dpi, drop)?;
+                            Ok((page, data, size))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    (1..=session.page_count())
+                        .map(|page| {
+                            let drop: Option<&dyn Fn(&typst::text::TextItem) -> bool> = if opts.live_text { Some(&live::live) } else { None };
+                            let (data, size) = page_jpeg(session, page, opts.dpi, drop)?;
+                            Ok((page, data, size))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?
+                }
+            };
+            for (page, data, (w, h)) in rendered {
                 let href = assets.add(&format!("page:{page}"), "images/page", "jpg", data);
                 if cover.is_none() && !opts.live_text {
                     cover = Some(href.clone());

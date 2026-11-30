@@ -42,6 +42,13 @@ impl Fonts {
 
     /// Fonts given as the contents of font files (each may hold several faces).
     pub fn from_data(files: impl IntoIterator<Item = Bytes>) -> Self {
+        Self::from_data_with_embedded(files, true)
+    }
+
+    /// Fonts given as the contents of font files, choosing whether Typst's
+    /// bundled fallback faces are included (`embedded = false` matches a
+    /// WebAssembly build built without `embedded-fonts`).
+    pub fn from_data_with_embedded(files: impl IntoIterator<Item = Bytes>, embedded: bool) -> Self {
         let mut store = FontStore::new();
         for data in files {
             for font in Font::iter(data) {
@@ -49,7 +56,21 @@ impl Fonts {
                 store.push((font, info));
             }
         }
-        Self::finish(store)
+        if embedded {
+            Self::finish(store)
+        } else {
+            Self { store, aliases: Mutex::default() }
+        }
+    }
+
+    /// Convenience wrapper accepting raw byte buffers (`Vec<u8>`).
+    pub fn from_raw(files: impl IntoIterator<Item = Vec<u8>>, embedded: bool) -> Self {
+        Self::from_data_with_embedded(files.into_iter().map(Bytes::new), embedded)
+    }
+
+    /// Counts how many font faces a file buffer contains (0 if invalid).
+    pub fn count_faces(data: Vec<u8>) -> usize {
+        Font::iter(Bytes::new(data)).count()
     }
 
     fn finish(#[allow(unused_mut)] mut store: FontStore) -> Self {
@@ -182,32 +203,50 @@ impl Virtual {
     }
 }
 
-/// The document's own files (pictures, drawings): given in memory, or read
-/// from under the asset root. In the browser there is no file system, so
-/// every file is given.
+/// The document's own files (pictures, drawings): given in memory, mapped to
+/// disk paths, or read from under the asset root. In the browser there is no
+/// file system, so every file is given in memory.
 #[derive(Clone, Default)]
 pub struct Files {
     root: Option<PathBuf>,
     /// Given files by path under the root, with a hash of their contents.
     given: Arc<Mutex<HashMap<String, (Bytes, u128)>>>,
+    /// Virtual paths mapped directly to files on disk (read lazily on demand).
+    mapped: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 impl Files {
     /// Files under `root`, plus any given later.
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: Some(root.into()), given: Default::default() }
+        Self { root: Some(root.into()), given: Default::default(), mapped: Default::default() }
     }
 
-    /// Only files that are given.
+    /// Only files that are given (in memory or mapped to disk paths).
     pub fn memory() -> Self {
         Self::default()
     }
 
     /// Gives (or replaces) the file at `path`, relative to the root.
     pub fn give(&self, path: &str, data: Vec<u8>) {
+        let key = clean(path).to_string();
         let data = Bytes::new(data);
         let hash = typst::utils::hash128(&data);
-        self.given.lock().expect("files").insert(clean(path).to_string(), (data, hash));
+        self.mapped.lock().expect("mapped files").remove(&key);
+        self.given.lock().expect("files").insert(key, (data, hash));
+    }
+
+    /// Maps (or replaces) a virtual asset `path` directly to a file on disk,
+    /// avoiding copying its bytes through IPC or memory until needed.
+    pub fn give_path(&self, path: &str, disk_path: impl Into<PathBuf>) {
+        let key = clean(path).to_string();
+        self.given.lock().expect("files").remove(&key);
+        self.mapped.lock().expect("mapped files").insert(key, disk_path.into());
+    }
+
+    /// Clears all in-memory and mapped files (keeps `root`).
+    pub fn clear(&self) {
+        self.given.lock().expect("files").clear();
+        self.mapped.lock().expect("mapped files").clear();
     }
 
     pub fn read(&self, path: &str) -> Option<Bytes> {
@@ -218,20 +257,31 @@ impl Files {
         if let Some((data, _)) = self.given.lock().expect("files").get(rel) {
             return Some(data.clone());
         }
+        if let Some(disk_path) = self.mapped.lock().expect("mapped files").get(rel).cloned() {
+            return fs::read(disk_path).ok().map(Bytes::new);
+        }
         fs::read(self.root.as_ref()?.join(rel)).ok().map(Bytes::new)
     }
 
     pub fn exists(&self, path: &str) -> bool {
         let rel = clean(path);
-        self.given.lock().expect("files").contains_key(rel) || self.root.as_ref().is_some_and(|r| r.join(rel).is_file())
+        self.given.lock().expect("files").contains_key(rel)
+            || self.mapped.lock().expect("mapped files").get(rel).is_some_and(|p| p.is_file())
+            || self.root.as_ref().is_some_and(|r| r.join(rel).is_file())
     }
 
     /// A number that changes when the file does: a given file's hash, or a
-    /// file's modification time.
+    /// file's modification time (combined with its path hash for mapped files).
     pub fn version(&self, path: &str) -> Option<u128> {
         let rel = clean(path);
         if let Some((_, hash)) = self.given.lock().expect("files").get(rel) {
             return Some(*hash);
+        }
+        if let Some(disk_path) = self.mapped.lock().expect("mapped files").get(rel).cloned() {
+            let meta = fs::metadata(&disk_path).ok()?;
+            let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let path_hash = typst::utils::hash128(disk_path.to_string_lossy().as_bytes());
+            return Some(mtime ^ path_hash ^ (meta.len() as u128));
         }
         let modified = fs::metadata(self.root.as_ref()?.join(rel)).and_then(|m| m.modified()).ok()?;
         modified.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos())

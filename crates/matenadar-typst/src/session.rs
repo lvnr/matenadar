@@ -96,6 +96,10 @@ pub struct PdfOptions {
     /// Optional target maximum PPI for deterministic Lanczos-3 downsampling of
     /// oversized raster images (`None` inherits `doc.print.max_ppi`).
     pub max_ppi: Option<f32>,
+    /// Optional JPEG quality (`1..=100`) for re-encoding opaque color raster
+    /// images as DCT JPEG when smaller than lossless PNG (and setting quality
+    /// for downsampled JPEGs). `None` preserves original encoding.
+    pub jpeg_quality: Option<u8>,
     /// Optional ISO-8601 UTC timestamp (`"YYYY-MM-DD"` or `"YYYY-MM-DDTHH:MM:SSZ"`).
     /// When omitted and PDF/A or embedded attachments require a creation date,
     /// a deterministic UTC timestamp is used.
@@ -407,6 +411,7 @@ impl Session {
             }
         }
         starts.sort_by_key(|s| s.0);
+        let items_by_id: HashMap<&str, &matenadar_model::Item> = self.doc.content.iter().map(|c| (c.id(), c)).collect();
         let pt = |l: Option<matenadar_model::Length>, d: f64| l.and_then(|l| l.pt()).unwrap_or(d);
         self.layout
             .pages()
@@ -415,7 +420,7 @@ impl Session {
             .map(|(i, p)| {
                 let page = i + 1;
                 let item = starts.iter().rev().find(|s| s.0 <= page).map(|s| s.1.clone());
-                let item_ref = item.as_deref().and_then(|id| self.doc.content.iter().find(|c| c.id() == id));
+                let item_ref = item.as_deref().and_then(|id| items_by_id.get(id).copied());
                 let master = item_ref.and_then(|c| c.master().map(str::to_string));
                 let notes = item_ref.and_then(|c| c.notes()).map(matenadar_model::Notes::plain_text);
                 let margins = master.as_deref().and_then(|m| self.doc.design.master(m)).map(|m| {
@@ -545,9 +550,9 @@ impl Session {
             Some(crate::effects::apply(layout, &self.generated.effects))
         };
 
-        if let Some(ppi) = max_ppi {
+        if max_ppi.is_some() || opts.jpeg_quality.is_some() {
             let base = export_layout.take().unwrap_or_else(|| self.layout.clone());
-            export_layout = Some(crate::resample::downsample_document(base, ppi));
+            export_layout = Some(crate::resample::downsample_document_with_options(base, max_ppi, opts.jpeg_quality));
         }
 
         let has_attachments = !opts.attachments.is_empty()
@@ -634,6 +639,104 @@ impl Session {
             rgb.extend_from_slice(&[px[0].saturating_add(paper), px[1].saturating_add(paper), px[2].saturating_add(paper)]);
         }
         Some((w, h, rgb))
+    }
+
+    /// A page rendered over white paper directly as JPEG bytes `(width, height, jpeg)`.
+    /// Uses 2× supersampling below 200 dpi when `supersample` is true.
+    pub fn jpeg(&self, page: usize, dpi: f32, bleed: bool, quality: u8, supersample: bool) -> Option<(u32, u32, Vec<u8>)> {
+        let p = self.layout.pages().get(page.checked_sub(1)?)?;
+        let factor = if supersample && dpi < 200.0 { 2.0 } else { 1.0 };
+        let opts = typst_render::RenderOptions {
+            pixel_per_pt: typst::utils::Scalar::new((dpi * factor / 72.0).into()),
+            render_bleed: bleed,
+        };
+        let rendered = typst_render::render(p, &opts);
+        let pixmap = if factor == 1.0 { rendered } else { halve(&rendered)? };
+        let (w, h) = (pixmap.width(), pixmap.height());
+        let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+        for px in pixmap.data().as_chunks::<4>().0 {
+            let paper = 255 - px[3];
+            rgb.extend_from_slice(&[
+                px[0].saturating_add(paper),
+                px[1].saturating_add(paper),
+                px[2].saturating_add(paper),
+            ]);
+        }
+        let img = image::RgbImage::from_raw(w, h, rgb)?;
+        let mut out = Vec::new();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+        img.write_with_encoder(enc).ok()?;
+        Some((w, h, out))
+    }
+
+    /// Fraction of pixels on `page` darker than 245/255 when rendered over white paper.
+    pub fn ink_fraction(&self, page: usize, dpi: f32, bleed: bool) -> Option<f64> {
+        let p = self.layout.pages().get(page.checked_sub(1)?)?;
+        let opts = typst_render::RenderOptions {
+            pixel_per_pt: typst::utils::Scalar::new((dpi / 72.0).into()),
+            render_bleed: bleed,
+        };
+        let pixmap = typst_render::render(p, &opts);
+        let count = (pixmap.width() as usize) * (pixmap.height() as usize);
+        if count == 0 {
+            return Some(0.0);
+        }
+        let mut ink: usize = 0;
+        for px in pixmap.data().as_chunks::<4>().0 {
+            // Premultiplied over white: straight_c * a + 255 * (1 - a) == px[c] + (255 - px[3]).
+            let paper = 255.0 - px[3] as f64;
+            let r = (px[0] as f64 + paper).min(255.0);
+            let g = (px[1] as f64 + paper).min(255.0);
+            let b = (px[2] as f64 + paper).min(255.0);
+            let gray = 0.299 * r + 0.587 * g + 0.114 * b;
+            if gray < 245.0 {
+                ink += 1;
+            }
+        }
+        Some(ink as f64 / count as f64)
+    }
+
+    /// 1-based numbers of effectively blank pages (`ink_fraction < threshold` at `dpi`).
+    /// Pages with substantial text or images in the layout report are skipped without rasterizing;
+    /// remaining candidate pages are rasterized in parallel on native targets.
+    pub fn blank_pages(&self, dpi: f32, threshold: f64) -> Vec<usize> {
+        use std::collections::HashSet;
+        let report = crate::inspect::report(self);
+        let mut non_blank = HashSet::new();
+        for page in &report {
+            let area = page.width * page.height;
+            let has_content = page.nodes.iter().any(|n| {
+                if n.kind == "image" || n.kind == "svg" {
+                    return true;
+                }
+                if matches!(n.kind, "p" | "h" | "text") {
+                    let na = (n.rect.x1 - n.rect.x0).max(0.0) * (n.rect.y1 - n.rect.y0).max(0.0);
+                    return na >= 0.01 * area;
+                }
+                false
+            });
+            if has_content {
+                non_blank.insert(page.page);
+            }
+        }
+        let candidates: Vec<usize> = (1..=self.page_count())
+            .filter(|p| !non_blank.contains(p))
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut blanks: Vec<usize> = {
+            use rayon::prelude::*;
+            candidates
+                .into_par_iter()
+                .filter(|&p| self.ink_fraction(p, dpi, true).is_some_and(|f| f < threshold))
+                .collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let mut blanks: Vec<usize> = candidates
+            .into_iter()
+            .filter(|&p| self.ink_fraction(p, dpi, true).is_some_and(|f| f < threshold))
+            .collect();
+        blanks.sort_unstable();
+        blanks
     }
 }
 

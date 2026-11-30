@@ -149,11 +149,7 @@ fn exceptions(doc: &Document) -> HashMap<String, Vec<usize>> {
 
 /// Whether any style, span or run of the document sets letter spacing.
 fn uses_tracking(doc: &Document) -> bool {
-    let d = &doc.design;
-    d.base.text.tracking.is_some()
-        || d.styles.values().any(|s| s.text.tracking.is_some())
-        || d.spans.values().any(|s| s.tracking.is_some())
-        || serde_json::to_string(&doc.content).is_ok_and(|c| c.contains("\"tracking\""))
+    matenadar_model::walk::has_tracking(doc)
 }
 
 /// A font size as Typst takes it: a percentage is of the surrounding size.
@@ -322,7 +318,7 @@ impl<'a> Gen<'a> {
                 .collect(),
             master_now: None,
             page_geom: None,
-            bleed_plates: serde_json::to_string(&doc.content).is_ok_and(|c| c.contains("\"plate\":\"bleed\"")),
+            bleed_plates: matenadar_model::walk::has_bleed_plates(doc),
         }
     }
 

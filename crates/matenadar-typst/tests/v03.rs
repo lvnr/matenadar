@@ -429,6 +429,7 @@ fn pdf_standards_and_facturx_embedded_attachments() {
                 relationship: Some("data".into()),
             }],
             max_ppi: None,
+            jpeg_quality: None,
             timestamp: Some("2026-11-26T12:00:00Z".into()),
         })
         .expect("programmatic PDF/A-3b");

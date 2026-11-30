@@ -35,6 +35,7 @@ PDF build options:
   --no-tagged         disable PDF tagging
   --attach SPEC       embed file (repeatable): path or name:path[:mime[:relationship[:description]]]
   --max-ppi N         deterministically downsample oversized raster images to at most N PPI
+  --jpeg-quality Q    re-encode opaque color rasters as DCT JPEG at quality Q (1-100) when smaller
 
 Common options:
   --root DIR          asset root (default: the document's folder)
@@ -369,11 +370,21 @@ fn pdf_options(args: &Args) -> Result<PdfOptions> {
         }
         None => None,
     };
+    let jpeg_quality = match args.get("--jpeg-quality") {
+        Some(v) => {
+            let q: u8 = v.parse().with_context(|| format!("invalid --jpeg-quality \"{v}\""))?;
+            if q == 0 || q > 100 {
+                bail!("--jpeg-quality must be between 1 and 100");
+            }
+            Some(q)
+        }
+        None => None,
+    };
     let mut attachments = Vec::new();
     for spec in args.all("--attach") {
         attachments.push(parse_attach(spec)?);
     }
-    Ok(PdfOptions { standards, tagged, attachments, max_ppi, timestamp: args.get("--pdf-timestamp").map(str::to_string) })
+    Ok(PdfOptions { standards, tagged, attachments, max_ppi, jpeg_quality, timestamp: args.get("--pdf-timestamp").map(str::to_string) })
 }
 
 fn parse_attach(spec: &str) -> Result<PdfAttachmentData> {

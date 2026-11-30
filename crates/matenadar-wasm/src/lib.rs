@@ -171,11 +171,13 @@ impl Engine {
         let bleed = p.get("bleed").and_then(Value::as_bool).unwrap_or(false);
         match method {
             "assets" => {
-                let doc = Document::from_json(&p.get("doc").ok_or("assets needs doc")?.to_string())?;
-                return Ok(Out::Json(json!({"fonts": doc.fonts, "files": doc.assets()})));
+                let raw = p.get("doc").ok_or("assets needs doc")?;
+                let doc = Document::from_value(raw.clone())?;
+                return Ok(Out::Json(json!({"fonts": doc.fonts, "files": Document::assets_in_value(raw)})));
             }
             "open" => {
-                let doc = Document::from_json(&p.get("doc").ok_or("open needs doc")?.to_string())?;
+                let raw = p.get("doc").ok_or("open needs doc")?;
+                let doc = Document::from_value(raw.clone())?;
                 let problems = matenadar_model::validate(&doc);
                 if !problems.is_empty() {
                     return Err(format!("the document has problems: {}", json!(problems)));
@@ -225,6 +227,18 @@ impl Engine {
             "png" => {
                 let dpi = scale()? * 72.0;
                 Out::Bytes(e.session().png(page()?, dpi, bleed).ok_or("no such page")?)
+            }
+            "jpeg" => {
+                let dpi = scale()? * 72.0;
+                let quality = p.get("quality").and_then(Value::as_u64).unwrap_or(82).clamp(1, 100) as u8;
+                let supersample = p.get("supersample").and_then(Value::as_bool).unwrap_or(true);
+                let (_, _, data) = e.session().jpeg(page()?, dpi, bleed, quality, supersample).ok_or("no such page")?;
+                Out::Bytes(data)
+            }
+            "blank_pages" => {
+                let dpi = p.get("dpi").and_then(Value::as_f64).unwrap_or(24.0) as f32;
+                let threshold = p.get("threshold").and_then(Value::as_f64).unwrap_or(0.0004);
+                Out::Json(json!(e.session().blank_pages(dpi, threshold)))
             }
             "rgba" => {
                 let (w, h, data) = e.session().rgba(page()?, scale()?, bleed).ok_or("no such page")?;
@@ -385,6 +399,7 @@ fn pdf_options(session: &Session, p: &Value) -> Result<PdfOptions> {
     }
     let tagged = p.get("tagged").and_then(Value::as_bool);
     let max_ppi = p.get("max_ppi").and_then(Value::as_f64).map(|v| v as f32);
+    let jpeg_quality = p.get("jpeg_quality").and_then(Value::as_u64).map(|v| v.clamp(1, 100) as u8);
     let mut attachments = Vec::new();
     if let Some(arr) = p.get("attachments").and_then(Value::as_array) {
         for item in arr {
@@ -427,6 +442,7 @@ fn pdf_options(session: &Session, p: &Value) -> Result<PdfOptions> {
         tagged,
         attachments,
         max_ppi,
+        jpeg_quality,
         timestamp: p.get("timestamp").and_then(Value::as_str).map(str::to_string),
     })
 }

@@ -211,6 +211,10 @@ export interface PdfOptions {
   max_ppi?: number;
   /** Alias for `max_ppi`. */
   maxPpi?: number;
+  /** Optional JPEG quality (1-100) for re-encoding opaque color rasters as DCT JPEG when smaller. */
+  jpeg_quality?: number;
+  /** Alias for `jpeg_quality`. */
+  jpegQuality?: number;
   /** Optional ISO-8601 UTC timestamp (`"YYYY-MM-DD"` or `"YYYY-MM-DDTHH:MM:SSZ"`). */
   timestamp?: string;
 }

@@ -478,13 +478,26 @@ impl Document {
         Ok(doc)
     }
 
+    /// Reads a document directly from an already-parsed JSON value, avoiding
+    /// re-serialization while keeping path-annotated error messages.
+    pub fn from_value(value: serde_json::Value) -> Result<Self, String> {
+        let doc: Document = serde_path_to_error::deserialize(value).map_err(|e| {
+            let path = e.path().to_string();
+            format!("{path}: {}", e.into_inner())
+        })?;
+        if doc.matenadar != VERSION {
+            return Err(format!("matenadar: this engine reads model version \"{VERSION}\", not \"{}\"", doc.matenadar));
+        }
+        Ok(doc)
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("documents serialize")
     }
 
-    /// The files the document draws (pictures and drawings), as it names
-    /// them under the asset root, each once.
-    pub fn assets(&self) -> Vec<String> {
+    /// Extracts asset paths (`src` / `image` string fields) from a JSON value
+    /// without re-serializing a parsed [`Document`].
+    pub fn assets_in_value(value: &serde_json::Value) -> Vec<String> {
         fn scan(v: &serde_json::Value, out: &mut indexmap::IndexSet<String>) {
             match v {
                 serde_json::Value::Object(map) => {
@@ -502,7 +515,13 @@ impl Document {
             }
         }
         let mut out = indexmap::IndexSet::new();
-        scan(&serde_json::to_value(self).unwrap_or_default(), &mut out);
+        scan(value, &mut out);
         out.into_iter().collect()
+    }
+
+    /// The files the document draws (pictures and drawings), as it names
+    /// them under the asset root, each once.
+    pub fn assets(&self) -> Vec<String> {
+        Self::assets_in_value(&serde_json::to_value(self).unwrap_or_default())
     }
 }

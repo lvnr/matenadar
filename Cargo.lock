@@ -1203,7 +1203,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "matenadar"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "matenadar-epub",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-epub"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-model"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "indexmap",
  "serde",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-typst"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "comemo",
  "image",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-wasm"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "matenadar-epub",
  "matenadar-model",

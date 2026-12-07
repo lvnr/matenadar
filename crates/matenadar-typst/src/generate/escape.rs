@@ -2,6 +2,12 @@
 /// the markup, of every backslash added, so a source offset can be mapped
 /// back to an offset in `text`. Newlines are not handled here: the
 /// generator turns them into `#linebreak()`.
+///
+/// Text often follows an embedded expression the generator wrote (a styled
+/// run's `#emph[…]`, a field, `#linebreak()`), and Typst reads on into that
+/// expression: a `;` ends it and is swallowed, a `(` calls it, a `.` reaches
+/// into it, a `[` gives it another body. Each of the four is escaped wherever
+/// it appears, so a run's first character can never join the code before it.
 pub fn escape(text: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len() + text.len() / 16);
     let mut escapes = Vec::new();
@@ -9,7 +15,7 @@ pub fn escape(text: &str) -> (String, Vec<usize>) {
         if matches!(
             c,
             '\\' | '#' | '*' | '_' | '`' | '$' | '<' | '>' | '@' | '[' | ']' | '~' | '-' | '.' | '\'' | '"' | '/' | '='
-                | '+'
+                | '+' | ';' | '('
         ) {
             escapes.push(out.len());
             out.push('\\');
@@ -92,6 +98,14 @@ mod tests {
         let (out, added) = with_breaks("It Describes Bookforge.", &ex);
         assert_eq!(out, "It De\u{ad}scribes Bookforge\u{2060}.");
         assert_eq!(added, [5, 6, 24, 25, 26]);
+    }
+
+    #[test]
+    fn escapes_what_would_join_the_expression_before_it() {
+        // After `#emph[…]` Typst would swallow the `;` and call the content with the `(`.
+        let (out, at) = escape("; the lost (1889)");
+        assert_eq!(out, r"\; the lost \(1889)");
+        assert_eq!(at, [0, 12]);
     }
 
     #[test]

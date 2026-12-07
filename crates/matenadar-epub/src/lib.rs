@@ -222,7 +222,11 @@ pub fn build_from(session: &Session, paths: &Paths, fonts: Arc<Fonts>, opts: &Op
                     Item::Section(s) => {
                         let file = format!("{}.xhtml", file_stem("s", &s.id, i));
                         let (body, headings) = w.section(s, &file, &mut assets);
-                        let title = s.title.clone().or_else(|| headings.first().map(|h| h.2.clone())).unwrap_or_else(|| format!("Section {}", i + 1));
+                        // A section with no title and no listed heading (a half-title, a title page, a copyright
+                        // page, a contents page whose heading is unlisted) has no entry in the reader's contents, as
+                        // it has none in the print outline; its file takes the book's title. Until 0.4.2 each was
+                        // listed as "Section N".
+                        let title = s.title.clone().or_else(|| headings.first().map(|h| h.2.clone())).unwrap_or_default();
                         chapters.push(Chapter { file, title, body, headings, viewport: None, spread: None });
                     }
                     Item::Spread(sp) => {

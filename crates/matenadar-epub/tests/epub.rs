@@ -169,3 +169,43 @@ fn live_text_in_print_colours_is_given_in_screen_colours() {
     let fill = page.split(" fill=\"").nth(1).and_then(|s| s.split('"').next()).expect("a fill");
     assert!(fill.starts_with("#00") && !page.contains("fill-opacity"), "cyan, opaque: {fill}");
 }
+
+#[test]
+fn untitled_front_pages_have_no_entry_in_the_readers_contents() {
+    // As Aldus sets a book's front matter: a half-title, a title page and a copyright page with no heading, a
+    // contents page whose heading is unlisted, then the chapters. Until 0.4.2 the reader's contents listed the
+    // first four as "Section 1" to "Section 4".
+    let doc = Document::from_json(
+        &json!({"matenadar": "1", "meta": {"title": "The Whale Road", "author": "Test", "lang": "en"},
+            "design": {"base": {"font": "Libertinus Serif", "size": 10, "line_height": 1.4},
+                "masters": {"m": {"width": "5in", "height": "8in", "margins": {"top": 36, "bottom": 36, "inside": 36, "outside": 36}}}},
+            "content": [
+                {"type": "section", "id": "half-title", "master": "m", "flow": [{"type": "p", "text": "The Whale Road"}]},
+                {"type": "section", "id": "title", "master": "m", "flow": [{"type": "p", "text": "The Whale Road"}, {"type": "p", "text": "Test"}]},
+                {"type": "section", "id": "copyright", "master": "m", "flow": [{"type": "p", "text": "Copyright © 2026 Test"}]},
+                {"type": "section", "id": "contents", "master": "m", "flow": [
+                    {"type": "h", "level": 1, "text": "Contents", "outline": false}, {"type": "toc", "depth": 1}]},
+                {"type": "section", "id": "chapter:01", "master": "m", "title": "The Whale Road", "flow": [
+                    {"type": "h", "level": 1, "text": "The Whale Road"}, {"type": "p", "text": "The old English poets had a word for the sea."}]},
+                {"type": "section", "id": "chapter:02", "master": "m", "flow": [
+                    {"type": "h", "level": 1, "text": "A Pond at Fifteen Knots"}, {"type": "p", "text": "Thoreau never went to sea."}]}
+            ]})
+        .to_string(),
+    )
+    .unwrap();
+    let bytes = build(&doc, &paths(), &Options::default()).expect("epub");
+    check_with_epubcheck(&bytes, "matenadar-untitled-front.epub");
+    let Some(nav) = file_in(&bytes, "matenadar-untitled-front.epub", "OEBPS/nav.xhtml") else { return };
+    let nav = String::from_utf8(nav).unwrap();
+    let entries: Vec<&str> = nav.split("<li><a href=\"").skip(1).map(|entry| entry.split("</a>").next().unwrap()).collect();
+    assert_eq!(entries.len(), 2, "only the chapters: {nav}");
+    assert!(entries[0].ends_with(">The Whale Road") && entries[1].ends_with(">A Pond at Fifteen Knots"), "{nav}");
+    assert!(!nav.contains("Section"), "{nav}");
+    // An untitled page's file takes the book's title.
+    let first = String::from_utf8(file_in(&bytes, "matenadar-untitled-front.epub", "OEBPS/s-half-title.xhtml").or_else(|| {
+        let listing = std::process::Command::new("unzip").args(["-Z1", std::env::temp_dir().join("matenadar-untitled-front.epub").to_str().unwrap()]).output().ok()?;
+        let name = String::from_utf8_lossy(&listing.stdout).lines().find(|line| line.contains("half-title"))?.to_string();
+        file_in(&bytes, "matenadar-untitled-front.epub", &name)
+    }).expect("the half-title's file")).unwrap();
+    assert!(first.contains("<title>The Whale Road</title>"), "{first}");
+}

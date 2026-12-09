@@ -499,11 +499,27 @@ impl Gen<'_> {
         } else {
             format!("[{content}]")
         };
+        let top_aligned = !matches!(t.valign.as_deref(), Some("middle") | Some("center") | Some("bottom"));
+        let inline_ov = match (hi, shrink, &place.id) {
+            (Some(h), false, Some(id)) if self.labels && top_aligned && t.columns.unwrap_or(1) <= 1 => {
+                let idx = self.overflows.len();
+                self.overflows.push((id.clone(), h));
+                Some(idx)
+            }
+            _ => None,
+        };
+        let ov_w = if auto_w { "auto" } else { "100%" };
         // Aligning the frame's content must not align what is inside it.
-        let inner = match t.valign.as_deref() {
-            Some("middle") | Some("center") if hi.is_some() => format!("align(horizon, block(width: 100%, {{ set align(top); {inner} }}))"),
-            Some("bottom") if hi.is_some() => format!("align(bottom, block(width: 100%, {{ set align(top); {inner} }}))"),
-            _ => inner,
+        // For top-aligned fixed-height frames, lay the content out inside an
+        // unconstrained block so its labelled frame keeps its true height and
+        // overflow is read directly after layout (no second `measure` pass).
+        let inner = match (t.valign.as_deref(), inline_ov) {
+            (Some("middle") | Some("center"), _) if hi.is_some() => format!("align(horizon, block(width: 100%, {{ set align(top); {inner} }}))"),
+            (Some("bottom"), _) if hi.is_some() => format!("align(bottom, block(width: 100%, {{ set align(top); {inner} }}))"),
+            (_, Some(idx)) => format!(
+                "block(width: {ov_w}, height: 100000pt, breakable: false, spacing: 0pt, [#block(width: {ov_w}, breakable: false, spacing: 0pt, {inner})<mt-ov-{idx}>])"
+            ),
+            (_, None) => inner,
         };
         let mut args = vec![format!("width: {}", if auto_w { "auto".to_string() } else { w.typst() })];
         if let Some(h) = &place.h {
@@ -554,7 +570,7 @@ impl Gen<'_> {
         }
         frame = self.rotated(place, rot, frame);
         let check = match (&hi, shrink, &place.id) {
-            (Some(h), false, Some(id)) if self.labels => format!("; mt-overflow({}, {wi}, {}pt, c)", str_lit(id), num(*h)),
+            (Some(h), false, Some(id)) if self.labels && inline_ov.is_none() => format!("; mt-overflow({}, {wi}, {}pt, c)", str_lit(id), num(*h)),
             _ => String::new(),
         };
         let shadow = match &place.shadow {

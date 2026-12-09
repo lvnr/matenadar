@@ -19,7 +19,7 @@ self.onmessage = async (event) => {
     const result = await mt[method](...args);
     self.postMessage({ id, result }, transferables(result));
   } catch (error) {
-    self.postMessage({ id, error: String(error?.message ?? error) });
+    self.postMessage({ id, error: String(error?.message ?? error), ...(error instanceof WebAssembly.RuntimeError ? { fatal: true } : {}) });
   }
 };
 

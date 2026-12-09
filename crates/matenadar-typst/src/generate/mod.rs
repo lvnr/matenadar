@@ -31,6 +31,8 @@ pub struct Generated {
     pub problems: Vec<String>,
     /// Opacity and outlining, by the number in an `mt-fx-<n>` label.
     pub effects: Vec<crate::effects::Effect>,
+    /// Fixed-height text frames checked for overflow after layout, by the number in an `mt-ov-<n>` label.
+    pub overflows: Vec<(String, f64)>,
 }
 
 /// Maps byte offsets in the generated source back to nodes, and to offsets
@@ -187,7 +189,7 @@ pub fn generate(doc: &Document, fonts: &Fonts, virt: &Virtual, files: &Files) ->
     let mut g = Gen::new(doc, fonts, virt, files);
     g.document();
     g.segments_sorted();
-    Generated { source: g.out, map: g.map, problems: g.problems, effects: g.effects }
+    Generated { source: g.out, map: g.map, problems: g.problems, effects: g.effects, overflows: g.overflows }
 }
 
 pub(crate) struct Gen<'a> {
@@ -224,6 +226,7 @@ pub(crate) struct Gen<'a> {
     /// must not break (the last two words of a `wrap: pretty` paragraph).
     pub nbsp_at: Option<usize>,
     pub effects: Vec<crate::effects::Effect>,
+    pub overflows: Vec<(String, f64)>,
     /// Hyphenation exceptions: a lowercase word and the character counts
     /// before its allowed breaks.
     pub hyphenation: HashMap<String, Vec<usize>>,
@@ -307,6 +310,7 @@ impl<'a> Gen<'a> {
             tracked: uses_tracking(doc),
             nbsp_at: None,
             effects: Vec::new(),
+            overflows: Vec::new(),
             hyphenation: exceptions(doc),
             hyphenating: false,
             resolved: HashMap::new(),

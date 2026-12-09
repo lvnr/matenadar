@@ -183,6 +183,11 @@ impl Engine {
                     return Err(format!("the document has problems: {}", json!(problems)));
                 }
                 let opts = check_options(p.get("check").unwrap_or(&Value::Null))?;
+                // Drop any prior document and its memoized layouts before allocating
+                // the new one so reopening or switching books never doubles peak WASM RAM.
+                self.editor = None;
+                self.result.clear();
+                matenadar_typst::evict_cache();
                 let fonts = self.built.get_or_insert_with(|| Arc::new(Fonts::from_data(self.fonts.iter().cloned()))).clone();
                 let paths = Paths { root: PathBuf::new(), font_dirs: vec![], system_fonts: false };
                 let s = Session::with_files(doc, paths, fonts, self.files.clone()).map_err(|e| e.to_string())?;
@@ -197,6 +202,8 @@ impl Engine {
             }
             "close" => {
                 self.editor = None;
+                self.result.clear();
+                matenadar_typst::evict_cache();
                 return Ok(Out::Json(json!(true)));
             }
             _ => {}

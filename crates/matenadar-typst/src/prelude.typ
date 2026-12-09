@@ -69,14 +69,33 @@
 // A paragraph at the narrowest width that keeps its number of lines.
 #let mt-balanced(al, body) = layout(size => {
   let w = size.width
-  let full = measure(block(width: w, body)).height
-  let lo = w * 0.35
-  let hi = w
-  for _ in range(12) {
-    let mid = (lo + hi) / 2
-    if measure(block(width: mid, body)).height > full + 0.01pt { lo = mid } else { hi = mid }
+  let nat = measure(body)
+  if nat.width <= w {
+    align(al, block(width: calc.min(w, nat.width + 0.2pt), body))
+  } else {
+    let m0 = measure(width: w, body)
+    let full = m0.height
+    let hi = calc.min(w, m0.width + 0.2pt)
+    if nat.height > 0pt and full <= nat.height + 0.01pt {
+      align(al, block(width: hi, body))
+    } else {
+      let lines = if nat.height > 0pt { calc.max(2, calc.round(full / nat.height)) } else { 2 }
+      let avg = nat.width / lines
+      let lo = calc.min(hi, calc.max(w * 0.35, avg - 12pt))
+      let mid = calc.max(lo, calc.min(hi, avg + 8pt))
+      for _ in range(4) {
+        if hi - lo <= 4pt { break }
+        let m = measure(width: mid, body)
+        if m.height > full + 0.01pt {
+          lo = mid
+        } else {
+          hi = calc.max(lo, calc.min(mid, m.width + 0.2pt))
+        }
+        mid = (lo + hi) / 2
+      }
+      align(al, block(width: hi, body))
+    }
   }
-  align(al, block(width: hi, body))
 })
 
 // Blocks shared out over `n` columns that end level. Blocks stay whole,

@@ -131,6 +131,15 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
     }
 
     let pages = s.layout().pages();
+    if !s.generated().overflows.is_empty() {
+        for (i, p) in pages.iter().enumerate() {
+            let page = i + 1;
+            if keep.is_some_and(|k| !k.contains(&page)) {
+                continue;
+            }
+            collect_overflows(&p.frame, page, &s.generated().overflows, &mut out);
+        }
+    }
     let gutter = opts.gutter_pt.unwrap_or_else(|| spine_gutter(pages.len()));
     let mut design_families: BTreeSet<String> = design_families(s);
     let resolved: Vec<String> = design_families.iter().filter_map(|f| s.fonts().resolve(f)).map(|f| f.to_lowercase()).collect();
@@ -318,6 +327,30 @@ fn picture_colour(image: &typst::visualize::Image) -> Option<crate::tone::Colour
         s.insert(key, colour);
     }
     Some(colour)
+}
+
+fn collect_overflows(frame: &typst::layout::Frame, page: usize, specs: &[(String, f64)], out: &mut Vec<Issue>) {
+    for (_, item) in frame.items() {
+        if let typst::layout::FrameItem::Group(g) = item {
+            if let Some((id, limit)) = g
+                .label
+                .and_then(|l| l.resolve().as_str().strip_prefix("mt-ov-")?.parse::<usize>().ok())
+                .and_then(|i| specs.get(i))
+            {
+                let over = g.frame.height().to_pt() - limit;
+                if over > 0.5 {
+                    out.push(Issue {
+                        severity: Severity::Error,
+                        code: "overflow",
+                        page: Some(page),
+                        node: Some(id.clone()),
+                        message: format!("the text of {id} runs {:.1} pt past its frame", over),
+                    });
+                }
+            }
+            collect_overflows(&g.frame, page, specs, out);
+        }
+    }
 }
 
 fn list(pages: &BTreeSet<usize>) -> String {

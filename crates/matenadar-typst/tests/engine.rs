@@ -93,13 +93,41 @@ fn frames_report_overflow_and_shrink_to_fit() {
         json!([{"type": "p", "id": "p1", "text": "x"}]),
         json!([{"type": "page", "id": "pg", "master": "body", "elements": [
             {"type": "text", "id": "over", "x": 72, "y": 72, "w": 144, "h": 40, "text": long},
-            {"type": "text", "id": "fits", "x": 72, "y": 200, "w": 144, "h": 300, "fit": "shrink", "min_size": 2, "text": long}
+            {"type": "text", "id": "clipped", "x": 220, "y": 72, "w": 144, "h": 40, "clip": true, "inset": 4, "text": long},
+            {"type": "text", "id": "bot", "x": 220, "y": 140, "w": 144, "h": 40, "valign": "bottom", "text": long},
+            {"type": "text", "id": "fits", "x": 72, "y": 200, "w": 144, "h": 300, "fit": "shrink", "min_size": 2, "text": long},
+            {"type": "text", "id": "short", "x": 220, "y": 200, "w": 144, "h": 60, "text": "Fits easily."}
         ]}]),
     ));
     let issues = check(&s, &CheckOptions::default());
-    let over: Vec<_> = issues.iter().filter(|i| i.code == "overflow").collect();
-    assert_eq!(over.len(), 1, "{issues:?}");
-    assert_eq!(over[0].node.as_deref(), Some("over"));
+    let mut over: Vec<_> = issues.iter().filter(|i| i.code == "overflow").filter_map(|i| i.node.as_deref()).collect();
+    over.sort();
+    assert_eq!(over, vec!["bot", "clipped", "over"], "{issues:?}");
+}
+
+#[test]
+fn balanced_paragraphs_narrow_multi_line_headings_without_adding_lines() {
+    let text = "A thoughtfully balanced multi-line title that narrows evenly";
+    let s = session(page(json!([
+        {"type": "text", "id": "plain", "x": 72, "y": 72, "w": 220, "blocks": [
+            {"type": "p", "id": "p-plain", "text": text}
+        ]},
+        {"type": "text", "id": "bal", "x": 72, "y": 160, "w": 220, "blocks": [
+            {"type": "p", "id": "p-bal", "set": {"wrap": "balance", "align": "center"}, "text": text}
+        ]},
+        {"type": "text", "id": "one", "x": 72, "y": 250, "w": 220, "blocks": [
+            {"type": "p", "id": "p-one", "set": {"wrap": "balance", "align": "center"}, "text": "Short"}
+        ]},
+        {"type": "text", "id": "empty", "x": 72, "y": 280, "w": 220, "blocks": [
+            {"type": "p", "id": "p-empty", "set": {"wrap": "balance"}, "text": ""}
+        ]}
+    ])));
+    let plain = rect_of(&s, "p-plain");
+    let bal = rect_of(&s, "p-bal");
+    let one = rect_of(&s, "p-one");
+    assert!(bal.x1 - bal.x0 < plain.x1 - plain.x0, "balanced narrows the widest line: {bal:?} vs {plain:?}");
+    assert!(((bal.y1 - bal.y0) - (plain.y1 - plain.y0)).abs() < 1.0, "balanced keeps the same line count: {bal:?} vs {plain:?}");
+    assert!(one.x0 > 140.0 && one.x1 < 225.0, "a short balanced centered line stays centered: {one:?}");
 }
 
 #[test]

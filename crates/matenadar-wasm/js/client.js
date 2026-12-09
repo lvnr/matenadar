@@ -42,12 +42,17 @@ export class MatenadarClient {
   constructor(worker) {
     this.#worker = worker;
     worker.onmessage = (event) => {
-      const { id, result, error } = event.data;
+      const { id, result, error, fatal } = event.data;
       const pending = this.#waiting.get(id);
       if (!pending) return;
       this.#waiting.delete(id);
-      if (error !== undefined) pending.reject(new Error(error));
-      else pending.resolve(result);
+      if (error !== undefined) {
+        const err = new Error(error);
+        if (fatal) err.fatal = true;
+        pending.reject(err);
+      } else {
+        pending.resolve(result);
+      }
     };
     worker.onerror = (event) => {
       const error = new Error(event.message || "the engine's worker failed");
@@ -68,6 +73,9 @@ export class MatenadarClient {
 
   terminate() {
     this.#worker.terminate();
+    const error = new Error("the engine's worker was terminated");
+    for (const pending of this.#waiting.values()) pending.reject(error);
+    this.#waiting.clear();
   }
 }
 

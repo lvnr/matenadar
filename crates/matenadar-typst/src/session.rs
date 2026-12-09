@@ -777,12 +777,22 @@ fn halve(src: &tiny_skia::Pixmap) -> Option<tiny_skia::Pixmap> {
     Some(out)
 }
 
+/// Clears Typst's global memoization cache immediately (useful before
+/// opening a new document in memory-constrained 32-bit WebAssembly).
+pub fn evict_cache() {
+    comemo::evict(0);
+}
+
 pub(crate) fn compile(world: &MtWorld) -> Result<(PagedDocument, Vec<String>), EngineError> {
     let warned = typst::compile::<PagedDocument>(world);
     // Typst memoizes the layout and keeps every result until told to forget:
     // without this, each edit's layouts stay for good (half a megabyte a
     // keystroke on a short book, and WebAssembly memory never shrinks).
-    // What the last few layouts used stays, as in Typst's own watch mode.
+    // On 32-bit WebAssembly keep only the latest compile warm (`evict(1)`) so
+    // back-to-back opens or wide edits never double peak linear memory.
+    #[cfg(target_arch = "wasm32")]
+    comemo::evict(1);
+    #[cfg(not(target_arch = "wasm32"))]
     comemo::evict(10);
     let warnings = warned
         .warnings

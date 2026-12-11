@@ -412,12 +412,23 @@ fn apply_frame(
     changed
 }
 
+static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+
+/// Clears cached resampled images (called by `evict_cache`).
+pub fn clear_cache() {
+    if let Some(cache) = CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 fn process_raster(
     raster: &RasterImage,
     target: (u32, u32),
     jpeg_quality: Option<u8>,
 ) -> Option<RasterImage> {
-    static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
     let raw = raster.data();
     let key: CacheKey = (typst::utils::hash128(raw), target.0, target.1, jpeg_quality);
     let cache = CACHE.get_or_init(Default::default);
@@ -426,14 +437,15 @@ fn process_raster(
         return RasterImage::new(bytes, fmt, raster.icc().cloned().map(Smart::Custom).unwrap_or(Smart::Auto)).ok();
     }
 
-    let dyn_img = image::load_from_memory(raw).ok()?;
+    // Reuse Typst's already-decoded DynamicImage instead of re-decoding `raw`.
+    let dyn_img = raster.dynamic();
     let (w, h) = (dyn_img.width(), dyn_img.height());
     if w == 0 || h == 0 {
         return None;
     }
     let needs_resize = w > target.0 || h > target.1;
     let is_gray = !dyn_img.color().has_color();
-    let real_alpha = dyn_img.color().has_alpha() && !is_effectively_opaque(&dyn_img);
+    let real_alpha = dyn_img.color().has_alpha() && !is_effectively_opaque(dyn_img);
     let was_jpg = matches!(raster.format(), RasterFormat::Exchange(ExchangeFormat::Jpg));
 
     let out_img = if needs_resize {
@@ -472,7 +484,7 @@ fn process_raster(
         }
         ExchangeFormat::Jpg
     } else {
-        out_img.write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Png).ok()?;
+        encoded = crate::tone::encode_fast_png(&out_img)?;
         ExchangeFormat::Png
     };
     let bytes = Bytes::new(encoded);

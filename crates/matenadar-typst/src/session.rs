@@ -1,20 +1,29 @@
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use matenadar_model::{Document, Op};
 use serde::Serialize;
 use typst::foundations::Label;
-use typst::introspection::{Introspector, PagedPosition};
-use typst::layout::{Abs, Point};
+use typst::introspection::Introspector;
+use typst::layout::{Abs, Frame, FrameItem, Point, Size as TypstSize, Transform};
+use typst::syntax::{FileId, Span, SyntaxKind, SyntaxNode};
 use typst::utils::PicoStr;
-use typst_ide::Jump;
 use typst_layout::{PagedDocument, PagedIntrospector};
 
 use crate::generate::{Generated, generate};
 use crate::world::{Files, Fonts, MtWorld, Virtual};
+
+/// Cached location of a Typst syntax span inside one of our generated source files.
+#[derive(Clone, Copy, Debug)]
+pub struct SpanLoc {
+    pub file: FileId,
+    pub offset: usize,
+    pub len: usize,
+    pub is_text: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineError(pub String);
@@ -193,10 +202,10 @@ pub struct Session {
     generated: Generated,
     world: MtWorld,
     layout: PagedDocument,
-    /// Each page's print, for telling which pages a change touched.
-    hashes: Vec<u128>,
-    /// The prints of the frames of `layout` (see `page_prints`).
-    prints: Prints,
+    /// Cached `Span -> SpanLoc` index across all generated source files (built lazily in O(CST)).
+    span_index: OnceLock<HashMap<Span, SpanLoc>>,
+    /// Each page's print and frame prints, populated lazily before the first `apply_all`.
+    prints_state: OnceLock<(Vec<u128>, Prints)>,
     warnings: Vec<String>,
     compile_time: Duration,
 }
@@ -205,7 +214,7 @@ pub struct Session {
 /// debugging the generator when layout fails).
 pub fn source_of(doc: &Document, paths: &Paths) -> String {
     let fonts = paths.fonts_for(doc);
-    generate(doc, &fonts, &Virtual::default(), &Files::at(&paths.root)).source
+    generate(doc, &fonts, &Virtual::default(), &Files::at(&paths.root)).full_source()
 }
 
 /// Times layout. WebAssembly in the browser has no clock to read, so there
@@ -244,13 +253,41 @@ impl Session {
     pub fn with_files(doc: Document, paths: Paths, fonts: Arc<Fonts>, files: Files) -> Result<Self, EngineError> {
         let virt = Virtual::default();
         let generated = generate(&doc, &fonts, &virt, &files);
-        let world = MtWorld::new(generated.source.clone(), files.clone(), fonts.clone(), virt.clone());
+        let world = MtWorld::from_sources(generated.main.clone(), generated.extra_sources(), files.clone(), fonts.clone(), virt.clone());
         let start = Stopwatch::start();
         let (layout, warnings) = compile(&world)?;
         let layout = crate::effects::apply(layout, &generated.effects);
         let compile_time = start.elapsed();
-        let (hashes, prints) = page_prints(&layout, &Prints::new());
-        Ok(Self { doc, paths, files, fonts, virt, generated, world, layout, hashes, prints, warnings, compile_time })
+        virt.retain_keys(&generated.virt_keys);
+        Ok(Self {
+            doc,
+            paths,
+            files,
+            fonts,
+            virt,
+            generated,
+            world,
+            layout,
+            span_index: OnceLock::new(),
+            prints_state: OnceLock::new(),
+            warnings,
+            compile_time,
+        })
+    }
+
+    /// O(1) span-to-source-offset index built once per compile across all content source files.
+    pub(crate) fn span_index(&self) -> &HashMap<Span, SpanLoc> {
+        self.span_index.get_or_init(|| {
+            let mut map = HashMap::new();
+            for f in &self.generated.files {
+                if let Some(src) = self.world.source_by_id(f.id) {
+                    walk_syntax_spans(f.id, src.root(), 0, &mut map);
+                }
+            }
+            let main = self.world.main_source();
+            walk_syntax_spans(main.id(), main.root(), 0, &mut map);
+            map
+        })
     }
 
     pub fn document(&self) -> &Document {
@@ -270,8 +307,8 @@ impl Session {
     }
 
     /// The generated program, for debugging the engine itself.
-    pub fn source(&self) -> &str {
-        &self.generated.source
+    pub fn source(&self) -> String {
+        self.generated.full_source()
     }
 
     pub fn page_count(&self) -> usize {
@@ -315,26 +352,32 @@ impl Session {
         let (doc, mut inverses) = self.doc.applied(ops).map_err(|e| EngineError(e.to_string()))?;
         inverses.reverse();
         let generated = generate(&doc, &self.fonts, &self.virt, &self.files);
-        self.world.set_source(&generated.source);
+        self.world.update_sources(&generated.main, generated.extra_sources());
         let start = Stopwatch::start();
         match compile(&self.world) {
             Ok((layout, warnings)) => {
                 let layout = crate::effects::apply(layout, &generated.effects);
                 let compile = start.elapsed();
-                let (hashes, prints) = page_prints(&layout, &self.prints);
-                let changed_pages = (0..hashes.len()).filter(|&i| self.hashes.get(i) != Some(&hashes[i])).map(|i| i + 1).collect();
+                let (prev_hashes, prev_prints) = self
+                    .prints_state
+                    .get_or_init(|| page_prints(&self.layout, &Prints::new()));
+                let (hashes, prints) = page_prints(&layout, prev_prints);
+                let changed_pages = (0..hashes.len()).filter(|&i| prev_hashes.get(i) != Some(&hashes[i])).map(|i| i + 1).collect();
+                self.virt.retain_keys(&generated.virt_keys);
                 self.doc = doc;
                 self.generated = generated;
                 self.layout = layout;
-                self.hashes = hashes;
-                self.prints = prints;
+                self.span_index = OnceLock::new();
+                let next_prints = OnceLock::new();
+                let _ = next_prints.set((hashes, prints));
+                self.prints_state = next_prints;
                 self.warnings = warnings;
                 self.compile_time = compile;
                 Ok(Changes { inverses, changed_pages, page_count: self.layout.pages().len(), compile })
             }
             Err(e) => {
-                let old = generate(&self.doc, &self.fonts, &self.virt, &self.files);
-                self.world.set_source(&old.source);
+                self.world.update_sources(&self.generated.main, self.generated.extra_sources());
+                self.virt.retain_keys(&self.generated.virt_keys);
                 Err(e)
             }
         }
@@ -343,16 +386,24 @@ impl Session {
     /// The node and plain-text offset under a point on a page (1-based
     /// page, points from the trim's top-left corner).
     pub fn locate(&self, page: usize, x_pt: f64, y_pt: f64) -> Option<(String, usize)> {
-        let pos = PagedPosition { page: NonZeroUsize::new(page)?, point: Point::new(Abs::pt(x_pt), Abs::pt(y_pt)) };
-        match typst_ide::jump_from_click(&self.world, &self.layout, &pos)? {
-            Jump::File(id, offset) if id == self.world.main_source().id() => {
-                if let Some((n, o)) = self.generated.map.locate(offset) {
-                    return Some((n.to_string(), o));
-                }
-                self.generated.map.node_at(offset).map(|n| (n.id.clone(), 0))
-            }
-            _ => None,
+        let p = self.layout.pages().get(page.checked_sub(1)?)?;
+        let spans = self.span_index();
+        let mut best_text: Option<(f64, String, usize)> = None;
+        let mut best_other: Option<(f64, String)> = None;
+        locate_in_frame(
+            &p.frame,
+            Transform::identity(),
+            x_pt,
+            y_pt,
+            spans,
+            &self.generated,
+            &mut best_text,
+            &mut best_other,
+        );
+        if let Some((_, id, offset)) = best_text {
+            return Some((id, offset));
         }
+        best_other.map(|(_, id)| (id, 0))
     }
 
     /// Where a node starts: 1-based page and point.
@@ -364,12 +415,11 @@ impl Session {
         Some((pos.page.get(), pos.point.x.to_pt(), pos.point.y.to_pt()))
     }
 
-        /// The program the engine generated, and where each node is in it, in
+    /// The program the engine generated, and where each node is in it, in
     /// UTF-16 code units (as JavaScript counts); `prelude` is the length of
     /// Matenadar's own definitions at its start.
     pub fn source_export(&self) -> SourceExport {
-        let text = &self.generated.source;
-        let nodes = self.generated.map.nodes();
+        let (text, nodes) = self.generated.full_source_with_nodes();
         let mut wanted: Vec<usize> = nodes.iter().flat_map(|n| [n.src.start, n.src.end]).collect();
         wanted.push(crate::generate::PRELUDE.len().min(text.len()));
         wanted.sort_unstable();
@@ -387,9 +437,9 @@ impl Session {
             utf16.insert(w, unit);
         }
         SourceExport {
-            text: text.clone(),
             prelude: utf16[&crate::generate::PRELUDE.len().min(text.len())],
             nodes: nodes.iter().map(|n| SourceNode { id: n.id.clone(), kind: n.kind, start: utf16[&n.src.start], end: utf16[&n.src.end] }).collect(),
+            text,
         }
     }
 
@@ -501,7 +551,11 @@ impl Session {
     /// One hash per page, equal wherever the engine runs when the pages are
     /// the same (the browser's build and the command line's).
     pub fn fingerprints(&self) -> Vec<String> {
-        self.layout.pages().iter().map(|p| format!("{:032x}", print_of(&p.frame))).collect()
+        self.layout
+            .pages()
+            .iter()
+            .map(|p| format!("{:032x}", print_of(&p.frame, &self.generated.lazy_images, &self.files)))
+            .collect()
     }
 
     pub fn pdf(&self) -> Result<Vec<u8>, EngineError> {
@@ -544,13 +598,27 @@ impl Session {
                     att.relationship.as_deref(),
                 ));
             }
-            let source = format!("{}\n{extra}", self.generated.source);
-            let world = MtWorld::new(source, self.files.clone(), self.fonts.clone(), virt);
+            let main = format!("{}\n{extra}", self.generated.main);
+            let world = MtWorld::from_sources(main, self.generated.extra_sources(), self.files.clone(), self.fonts.clone(), virt);
             let (layout, _) = compile(&world)?;
             Some(crate::effects::apply(layout, &self.generated.effects))
         };
 
-        if max_ppi.is_some() || opts.jpeg_quality.is_some() {
+        // Materialize lazy raster images (applying filter, opacity, max_ppi, and jpeg_quality
+        // in one parallel pass on native).
+        if !self.generated.lazy_images.is_empty() {
+            let base = export_layout.take().unwrap_or_else(|| self.layout.clone());
+            export_layout = Some(crate::lazy_images::materialize_document_for_pdf(
+                base,
+                &self.generated.lazy_images,
+                &self.files,
+                max_ppi,
+                opts.jpeg_quality,
+            ));
+        }
+
+        // Also handle any non-lazy raster images if max_ppi or jpeg_quality was requested.
+        if (max_ppi.is_some() || opts.jpeg_quality.is_some()) && self.generated.lazy_images.is_empty() {
             let base = export_layout.take().unwrap_or_else(|| self.layout.clone());
             export_layout = Some(crate::resample::downsample_document_with_options(base, max_ppi, opts.jpeg_quality));
         }
@@ -577,19 +645,24 @@ impl Session {
         typst_pdf::pdf(target, &typst_opts).map_err(diagnostics)
     }
 
-    pub fn svg(&self, page: usize, bleed: bool) -> Option<String> {
+    fn materialized_page(&self, page: usize) -> Option<typst_layout::Page> {
         let p = self.layout.pages().get(page.checked_sub(1)?)?;
-        Some(typst_svg::svg(p, &typst_svg::SvgOptions { render_bleed: bleed, ..Default::default() }))
+        Some(crate::lazy_images::materialize_page(p, &self.generated.lazy_images, &self.files))
+    }
+
+    pub fn svg(&self, page: usize, bleed: bool) -> Option<String> {
+        let p = self.materialized_page(page)?;
+        Some(typst_svg::svg(&p, &typst_svg::SvgOptions { render_bleed: bleed, ..Default::default() }))
     }
 
     /// A page as PNG at `dpi` dots per inch. Below 200 dpi the page is drawn
     /// at twice the size and scaled down, for smooth edges: small type, hairlines
     /// and QR codes stay legible on screen.
     pub fn png(&self, page: usize, dpi: f32, bleed: bool) -> Option<Vec<u8>> {
-        let p = self.layout.pages().get(page.checked_sub(1)?)?;
+        let p = self.materialized_page(page)?;
         let factor = if dpi < 200.0 { 2.0 } else { 1.0 };
         let opts = typst_render::RenderOptions { pixel_per_pt: typst::utils::Scalar::new((dpi * factor / 72.0).into()), render_bleed: bleed };
-        let pixmap = typst_render::render(p, &opts);
+        let pixmap = typst_render::render(&p, &opts);
         if factor == 1.0 { pixmap.encode_png().ok() } else { halve(&pixmap)?.encode_png().ok() }
     }
 }
@@ -598,9 +671,9 @@ impl Session {
     /// A page as straight (not premultiplied) RGBA pixels, `scale` pixels
     /// per point, for a canvas: (width, height, pixels).
     pub fn rgba(&self, page: usize, scale: f32, bleed: bool) -> Option<(u32, u32, Vec<u8>)> {
-        let p = self.layout.pages().get(page.checked_sub(1)?)?;
+        let p = self.materialized_page(page)?;
         let opts = typst_render::RenderOptions { pixel_per_pt: typst::utils::Scalar::new(scale.into()), render_bleed: bleed };
-        let pixmap = typst_render::render(p, &opts);
+        let pixmap = typst_render::render(&p, &opts);
         let (w, h) = (pixmap.width(), pixmap.height());
         let mut data = pixmap.take();
         for px in data.as_chunks_mut::<4>().0 {
@@ -618,19 +691,12 @@ impl Session {
     /// supersampling), for pictures that are compressed next (an ebook's
     /// pages); without the text runs `drop` picks, when given.
     pub fn rgb(&self, page: usize, dpi: f32, drop: Option<&dyn Fn(&typst::text::TextItem) -> bool>) -> Option<(u32, u32, Vec<u8>)> {
-        let p = self.layout.pages().get(page.checked_sub(1)?)?;
-        let stripped;
-        let p = match drop {
-            Some(drop) => {
-                let mut q = p.clone();
-                q.frame = without_text(&q.frame, drop);
-                stripped = q;
-                &stripped
-            }
-            None => p,
-        };
+        let mut p = self.materialized_page(page)?;
+        if let Some(drop) = drop {
+            p.frame = without_text(&p.frame, drop);
+        }
         let opts = typst_render::RenderOptions { pixel_per_pt: typst::utils::Scalar::new((dpi / 72.0).into()), render_bleed: false };
-        let pixmap = typst_render::render(p, &opts);
+        let pixmap = typst_render::render(&p, &opts);
         let (w, h) = (pixmap.width(), pixmap.height());
         let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
         for px in pixmap.data().as_chunks::<4>().0 {
@@ -644,13 +710,13 @@ impl Session {
     /// A page rendered over white paper directly as JPEG bytes `(width, height, jpeg)`.
     /// Uses 2× supersampling below 200 dpi when `supersample` is true.
     pub fn jpeg(&self, page: usize, dpi: f32, bleed: bool, quality: u8, supersample: bool) -> Option<(u32, u32, Vec<u8>)> {
-        let p = self.layout.pages().get(page.checked_sub(1)?)?;
+        let p = self.materialized_page(page)?;
         let factor = if supersample && dpi < 200.0 { 2.0 } else { 1.0 };
         let opts = typst_render::RenderOptions {
             pixel_per_pt: typst::utils::Scalar::new((dpi * factor / 72.0).into()),
             render_bleed: bleed,
         };
-        let rendered = typst_render::render(p, &opts);
+        let rendered = typst_render::render(&p, &opts);
         let pixmap = if factor == 1.0 { rendered } else { halve(&rendered)? };
         let (w, h) = (pixmap.width(), pixmap.height());
         let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
@@ -671,12 +737,12 @@ impl Session {
 
     /// Fraction of pixels on `page` darker than 245/255 when rendered over white paper.
     pub fn ink_fraction(&self, page: usize, dpi: f32, bleed: bool) -> Option<f64> {
-        let p = self.layout.pages().get(page.checked_sub(1)?)?;
+        let p = self.materialized_page(page)?;
         let opts = typst_render::RenderOptions {
             pixel_per_pt: typst::utils::Scalar::new((dpi / 72.0).into()),
             render_bleed: bleed,
         };
-        let pixmap = typst_render::render(p, &opts);
+        let pixmap = typst_render::render(&p, &opts);
         let count = (pixmap.width() as usize) * (pixmap.height() as usize);
         if count == 0 {
             return Some(0.0);
@@ -777,10 +843,14 @@ fn halve(src: &tiny_skia::Pixmap) -> Option<tiny_skia::Pixmap> {
     Some(out)
 }
 
-/// Clears Typst's global memoization cache immediately (useful before
-/// opening a new document in memory-constrained 32-bit WebAssembly).
+/// Clears Typst's global memoization cache and Matenadar's static image/check
+/// caches immediately (useful before opening a new document in 32-bit WebAssembly).
 pub fn evict_cache() {
     comemo::evict(0);
+    crate::lazy_images::clear_caches();
+    crate::resample::clear_cache();
+    crate::generate::clear_caches();
+    crate::check::clear_cache();
 }
 
 pub(crate) fn compile(world: &MtWorld) -> Result<(PagedDocument, Vec<String>), EngineError> {
@@ -890,6 +960,135 @@ fn diagnostics(errors: typst::ecow::EcoVec<typst::diag::SourceDiagnostic>) -> En
     )
 }
 
+/// Zero-allocation wrapper for hashing glyph geometry without building a temp `Vec`.
+struct GlyphRunHash<'a>(&'a [typst::text::Glyph]);
+
+impl Hash for GlyphRunHash<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for g in self.0 {
+            (g.id, g.x_advance, g.x_offset, g.y_advance, g.y_offset).hash(state);
+        }
+    }
+}
+
+/// Traverses a Typst CST in O(N) once to build a `Span -> SpanLoc` index.
+fn walk_syntax_spans(file: FileId, node: &SyntaxNode, offset: usize, out: &mut HashMap<Span, SpanLoc>) {
+    let span = node.span();
+    if !span.is_detached() {
+        out.insert(span, SpanLoc { file, offset, len: node.len(), is_text: node.kind() == SyntaxKind::Text });
+    }
+    let mut pos = offset;
+    for child in node.children() {
+        walk_syntax_spans(file, child, pos, out);
+        pos += child.len();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn locate_in_frame(
+    frame: &Frame,
+    ts: Transform,
+    x_pt: f64,
+    y_pt: f64,
+    spans: &HashMap<Span, SpanLoc>,
+    generated: &Generated,
+    best_text: &mut Option<(f64, String, usize)>,
+    best_other: &mut Option<(f64, String)>,
+) {
+    let box_of = |at: Point, sz: TypstSize, ts: Transform| -> (f64, f64, f64, f64) {
+        let pts = [
+            at.transform(ts),
+            Point::new(at.x + sz.x, at.y).transform(ts),
+            Point::new(at.x, at.y + sz.y).transform(ts),
+            Point::new(at.x + sz.x, at.y + sz.y).transform(ts),
+        ];
+        let x0 = pts.iter().map(|p| p.x.to_pt()).fold(f64::INFINITY, f64::min);
+        let x1 = pts.iter().map(|p| p.x.to_pt()).fold(f64::NEG_INFINITY, f64::max);
+        let y0 = pts.iter().map(|p| p.y.to_pt()).fold(f64::INFINITY, f64::min);
+        let y1 = pts.iter().map(|p| p.y.to_pt()).fold(f64::NEG_INFINITY, f64::max);
+        (x0, y0, x1, y1)
+    };
+    for (pos, item) in frame.items() {
+        match item {
+            FrameItem::Group(g) => {
+                let ts2 = ts.pre_concat(Transform::translate(pos.x, pos.y)).pre_concat(g.transform);
+                locate_in_frame(&g.frame, ts2, x_pt, y_pt, spans, generated, best_text, best_other);
+            }
+            FrameItem::Text(text) => {
+                let metrics = text.font.metrics();
+                let asc = metrics.ascender.at(text.size);
+                let desc = metrics.descender.at(text.size);
+                let h = asc - desc;
+                let width: Abs = text.glyphs.iter().map(|g| g.x_advance.at(text.size)).sum();
+                let (x0, y0, x1, y1) = box_of(Point::new(pos.x, pos.y - asc), TypstSize::new(width, h), ts);
+                let slop = 2.0;
+                if x_pt < x0 - slop || x_pt > x1 + slop || y_pt < y0 - slop || y_pt > y1 + slop {
+                    continue;
+                }
+                let mut gx = Abs::zero();
+                for glyph in &text.glyphs {
+                    let adv = glyph.x_advance.at(text.size);
+                    let (gx0, gy0, gx1, gy1) = box_of(Point::new(pos.x + gx, pos.y - asc), TypstSize::new(adv, h), ts);
+                    gx += adv;
+                    let dx = if x_pt < gx0 { gx0 - x_pt } else if x_pt > gx1 { x_pt - gx1 } else { 0.0 };
+                    let dy = if y_pt < gy0 { gy0 - y_pt } else if y_pt > gy1 { y_pt - gy1 } else { 0.0 };
+                    let dist = dx * dx + dy * dy;
+                    if let Some(loc) = spans.get(&glyph.span.0)
+                        && let Some(map) = generated.map_for(loc.file)
+                    {
+                        let right_half = x_pt > (gx0 + gx1) * 0.5;
+                        let range_len = glyph.range().len();
+                        let src = if loc.is_text {
+                            loc.offset + glyph.span.1 as usize + if right_half { range_len } else { 0 }
+                        } else {
+                            loc.offset + if right_half { loc.len } else { 0 }
+                        };
+                        if let Some((node, off)) = map.locate(src) {
+                            if best_text.as_ref().is_none_or(|b| dist < b.0) {
+                                *best_text = Some((dist, node.to_string(), off));
+                            }
+                        } else if let Some(n) = map.node_at(loc.offset) {
+                            let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+                            if best_other.as_ref().is_none_or(|b| area < b.0) {
+                                *best_other = Some((area, n.id.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            FrameItem::Image(_, size, span) => {
+                let (x0, y0, x1, y1) = box_of(*pos, *size, ts);
+                if x_pt >= x0 - 1.0 && x_pt <= x1 + 1.0 && y_pt >= y0 - 1.0 && y_pt <= y1 + 1.0
+                    && let Some(loc) = spans.get(span)
+                    && let Some(map) = generated.map_for(loc.file)
+                    && let Some(n) = map.node_at(loc.offset)
+                {
+                    let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+                    if best_other.as_ref().is_none_or(|b| area < b.0) {
+                        *best_other = Some((area, n.id.clone()));
+                    }
+                }
+            }
+            FrameItem::Shape(shape, span) => {
+                let b = crate::inspect::fast_shape_bbox(shape);
+                let (x0, y0, x1, y1) = box_of(*pos + b.min, TypstSize::new(b.max.x - b.min.x, b.max.y - b.min.y), ts);
+                if x_pt >= x0 - 1.0 && x_pt <= x1 + 1.0 && y_pt >= y0 - 1.0 && y_pt <= y1 + 1.0
+                    && let Some(loc) = spans.get(span)
+                    && let Some(map) = generated.map_for(loc.file)
+                    && let Some(n) = map.node_at(loc.offset)
+                {
+                    let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+                    if best_other.as_ref().is_none_or(|b| area < b.0) {
+                        *best_other = Some((area, n.id.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Prints of frames (what they draw, as in `frame_print`), by where a
 /// frame's items are in memory and its size. Those of the layout in hand: that
 /// layout keeps their items alive, so a frame of the next layout whose items
@@ -924,8 +1123,7 @@ fn frame_print(frame: &typst::layout::Frame, known: &Prints, next: &mut Prints) 
         match item {
             FrameItem::Group(g) => parts.push(hash128(&(pos, g.transform, &g.clip, frame_print(&g.frame, known, next)))),
             FrameItem::Text(t) => {
-                let glyphs: Vec<_> = t.glyphs.iter().map(|g| (g.id, g.x_advance, g.x_offset, g.y_advance, g.y_offset)).collect();
-                parts.push(hash128(&(pos, &t.font, t.size, &t.fill, &t.stroke, t.lang, t.region, &t.text, glyphs)));
+                parts.push(hash128(&(pos, &t.font, t.size, &t.fill, &t.stroke, t.lang, t.region, &t.text, GlyphRunHash(&t.glyphs))));
             }
             FrameItem::Shape(shape, _) => parts.push(hash128(&(pos, shape))),
             FrameItem::Image(image, size, _) => parts.push(hash128(&(pos, image, size))),
@@ -941,8 +1139,19 @@ fn frame_print(frame: &typst::layout::Frame, known: &Prints, next: &mut Prints) 
 /// A hash of what a frame draws, leaving out where in the generated
 /// program each piece came from: those positions differ between a document
 /// edited in place and the same document laid out afresh.
-fn print_of(frame: &typst::layout::Frame) -> u128 {
-    fn visit(frame: &typst::layout::Frame, out: &mut Vec<u128>) {
+/// Lazy raster placeholders are hashed by their deterministic image spec and
+/// underlying byte hash so CLI (disk mtime) and WASM (in-memory) match exactly.
+fn print_of(
+    frame: &typst::layout::Frame,
+    lazy_images: &HashMap<u128, crate::lazy_images::LazyImageSpec>,
+    files: &Files,
+) -> u128 {
+    fn visit(
+        frame: &typst::layout::Frame,
+        lazy_images: &HashMap<u128, crate::lazy_images::LazyImageSpec>,
+        files: &Files,
+        out: &mut Vec<u128>,
+    ) {
         use typst::layout::FrameItem;
         use typst::utils::hash128;
         out.push(hash128(&frame.size()));
@@ -950,21 +1159,42 @@ fn print_of(frame: &typst::layout::Frame) -> u128 {
             match item {
                 FrameItem::Group(g) => {
                     out.push(hash128(&(pos, g.transform, &g.clip)));
-                    visit(&g.frame, out);
+                    visit(&g.frame, lazy_images, files, out);
                     out.push(0);
                 }
                 FrameItem::Text(t) => {
-                    let glyphs: Vec<_> = t.glyphs.iter().map(|g| (g.id, g.x_advance, g.x_offset, g.y_advance, g.y_offset)).collect();
-                    out.push(hash128(&(pos, &t.font, t.size, &t.fill, &t.stroke, t.lang, t.region, &t.text, glyphs)));
+                    out.push(hash128(&(pos, &t.font, t.size, &t.fill, &t.stroke, t.lang, t.region, &t.text, GlyphRunHash(&t.glyphs))));
                 }
                 FrameItem::Shape(shape, _) => out.push(hash128(&(pos, shape))),
-                FrameItem::Image(image, size, _) => out.push(hash128(&(pos, image, size))),
+                FrameItem::Image(image, size, _) => {
+                    if let Some(spec) = crate::lazy_images::lookup(image, lazy_images) {
+                        let content_hash = files
+                            .read(&spec.path)
+                            .map(|b| hash128(b.as_slice()))
+                            .unwrap_or(spec.version);
+                        let filter_json = spec.filter.as_ref().and_then(|f| serde_json::to_string(f).ok()).unwrap_or_default();
+                        out.push(hash128(&(
+                            "lazy",
+                            pos,
+                            size,
+                            &spec.path,
+                            spec.width,
+                            spec.height,
+                            spec.dpi.map(f64::to_bits),
+                            filter_json,
+                            spec.opacity.to_bits(),
+                            content_hash,
+                        )));
+                    } else {
+                        out.push(hash128(&(pos, image, size)));
+                    }
+                }
                 FrameItem::Link(_, size) => out.push(hash128(&(pos, size))),
                 FrameItem::Tag(_) => {}
             }
         }
     }
     let mut parts = Vec::new();
-    visit(frame, &mut parts);
+    visit(frame, lazy_images, files, &mut parts);
     typst::utils::hash128(&parts)
 }

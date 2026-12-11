@@ -2,14 +2,15 @@
 //! safe-area margins, spine gutter, image resolution, black-ink colour checks,
 //! missing glyphs, fallback fonts, widows and orphans).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 use typst::foundations::Label;
 use typst::introspection::Introspector;
 use typst::utils::PicoStr;
 
-use crate::inspect::{Item, Kind, items, items_on};
+use crate::inspect::{Item, Kind, items_on_opts};
 use crate::session::Session;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -76,7 +77,8 @@ pub fn spine_gutter(pages: usize) -> f64 {
 
 pub fn check(s: &Session, opts: &CheckOptions) -> Vec<Issue> {
     let mut out = document_issues(s);
-    out.extend(page_issues(s, opts, &items(s), None));
+    let all = items_on_opts(s, 1..=s.layout().pages().len(), false);
+    out.extend(page_issues(s, opts, &all, None));
     out
 }
 
@@ -99,7 +101,7 @@ pub fn document_issues(s: &Session) -> Vec<Issue> {
 /// widow is known only from the page before.
 pub fn check_pages(s: &Session, opts: &CheckOptions, pages: &BTreeSet<usize>) -> Vec<Issue> {
     let around: BTreeSet<usize> = pages.iter().flat_map(|&p| [p.saturating_sub(1), p, p + 1]).filter(|&p| p > 0).collect();
-    page_issues(s, opts, &items_on(s, around), Some(pages))
+    page_issues(s, opts, &items_on_opts(s, around, false), Some(pages))
 }
 
 /// Issues found in `all` (items of some or every page), kept only for
@@ -234,7 +236,7 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
         }
     }
     if opts.black_ink || s.document().black_ink() {
-        out.extend(colour_issues(all));
+        out.extend(colour_issues(s, all));
     }
     if let Some(keep) = keep {
         out.retain(|i| i.page.is_some_and(|p| keep.contains(&p)));
@@ -242,15 +244,27 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
     out
 }
 
+static SEEN_COLOUR: OnceLock<Mutex<HashMap<u128, crate::tone::Colour>>> = OnceLock::new();
+
+/// Clears cached picture-colour measurements (called by `evict_cache`).
+pub fn clear_cache() {
+    if let Some(seen) = SEEN_COLOUR.get()
+        && let Ok(mut guard) = seen.lock()
+    {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 /// On a black-ink interior, whatever is drawn in colour: a printer turns it
 /// to grey with tones nobody chose. One issue per element (or node) and page.
-fn colour_issues(all: &[Item]) -> Vec<Issue> {
+fn colour_issues(s: &Session, all: &[Item]) -> Vec<Issue> {
     let mut hits: BTreeMap<(usize, String), String> = BTreeMap::new();
     for item in all {
         let what = match &item.kind {
             Kind::Text { fill, .. } => colour_of(fill).map(|c| format!("text in {c}")),
             Kind::Shape { paints } => paints.iter().find_map(colour_of).map(|c| format!("a shape in {c}")),
-            Kind::Image { image, .. } => picture_colour(image)
+            Kind::Image { image, .. } => picture_colour(s, image)
                 .filter(crate::tone::Colour::is_colour)
                 .map(|c| format!("a colour picture ({:.0}% of it clearly in colour)", c.share * 100.0)),
         };
@@ -288,12 +302,33 @@ fn colour_of(p: &typst::visualize::Paint) -> Option<String> {
 
 /// How much colour a picture holds, measured once per picture: a raster's
 /// pixels, or a drawing rendered small.
-fn picture_colour(image: &typst::visualize::Image) -> Option<crate::tone::Colour> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static SEEN: OnceLock<Mutex<HashMap<u128, crate::tone::Colour>>> = OnceLock::new();
+fn picture_colour(s: &Session, image: &typst::visualize::Image) -> Option<crate::tone::Colour> {
+    // Lazy raster placeholder: a grayscale filter mathematically produces 0% colour
+    // without needing to decode a single pixel!
+    if let Some(spec) = crate::lazy_images::lookup(image, &s.generated().lazy_images) {
+        if spec.filter.as_ref().is_some_and(|f| f.gray) {
+            return Some(crate::tone::Colour { share: 0.0, mean: 0.0 });
+        }
+        let key = typst::utils::hash128(&(&spec.path, spec.version, spec.filter.is_some()));
+        let seen = SEEN_COLOUR.get_or_init(Default::default);
+        if let Some(c) = seen.lock().ok()?.get(&key) {
+            return Some(*c);
+        }
+        // Only decode when an unfiltered picture sits on a black-ink book.
+        let raw = s.files().read(&spec.path)?;
+        let img = image::load_from_memory(&raw).ok()?;
+        let colour = crate::tone::colour(&img);
+        if let Ok(mut guard) = seen.lock() {
+            if guard.len() > 4096 {
+                guard.clear();
+            }
+            guard.insert(key, colour);
+        }
+        return Some(colour);
+    }
+
     let key = typst::utils::hash128(image);
-    let seen = SEEN.get_or_init(Default::default);
+    let seen = SEEN_COLOUR.get_or_init(Default::default);
     if let Some(c) = seen.lock().ok()?.get(&key) {
         return Some(*c);
     }
@@ -320,22 +355,22 @@ fn picture_colour(image: &typst::visualize::Image) -> Option<crate::tone::Colour
             crate::tone::colour(&image::DynamicImage::ImageRgba8(img))
         }
     };
-    if let Ok(mut s) = seen.lock() {
-        if s.len() > 4096 {
-            s.clear();
+    if let Ok(mut guard) = seen.lock() {
+        if guard.len() > 4096 {
+            guard.clear();
         }
-        s.insert(key, colour);
+        guard.insert(key, colour);
     }
     Some(colour)
 }
 
-fn collect_overflows(frame: &typst::layout::Frame, page: usize, specs: &[(String, f64)], out: &mut Vec<Issue>) {
+fn collect_overflows(frame: &typst::layout::Frame, page: usize, specs: &HashMap<u64, (String, f64)>, out: &mut Vec<Issue>) {
     for (_, item) in frame.items() {
         if let typst::layout::FrameItem::Group(g) = item {
             if let Some((id, limit)) = g
                 .label
-                .and_then(|l| l.resolve().as_str().strip_prefix("mt-ov-")?.parse::<usize>().ok())
-                .and_then(|i| specs.get(i))
+                .and_then(|l| u64::from_str_radix(l.resolve().as_str().strip_prefix("mt-ov-")?, 16).ok())
+                .and_then(|k| specs.get(&k))
             {
                 let over = g.frame.height().to_pt() - limit;
                 if over > 0.5 {

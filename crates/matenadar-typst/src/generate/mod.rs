@@ -9,30 +9,98 @@ mod pictures;
 pub mod typ;
 mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use indexmap::IndexMap;
 use matenadar_model::style::{Align, Case, LineHeight, Master, Style, TextStyle};
 use matenadar_model::units::num;
 use matenadar_model::{Document, Item, Length};
+use typst::syntax::FileId;
 
 use crate::glyphs::{VMetrics, pick, weight_number};
-use crate::world::{Files, Fonts, Virtual};
+use crate::lazy_images::LazyImageSpec;
+use crate::world::{Files, Fonts, Virtual, source_file_id};
 use typ::{Palette, str_lit};
+
+pub use pictures::clear_caches;
 
 pub const PRELUDE: &str = include_str!("../prelude.typ");
 
-/// Typst source generated from a document, with its source map.
-pub struct Generated {
+/// One generated Typst source file (e.g. `/@src/design.typ` or `/@src/item-<hash>.typ`).
+pub struct GeneratedFile {
+    pub id: FileId,
+    pub path: String,
     pub source: String,
     pub map: SourceMap,
+}
+
+/// Typst program generated from a document, split across files so `comemo`
+/// caches untouched design definitions and untouched content items independently.
+pub struct Generated {
+    /// `main.typ` source text.
+    pub main: String,
+    /// Design + per-chunk `/@src/*.typ` files.
+    pub files: Vec<GeneratedFile>,
+    /// Source maps indexed by `FileId` (includes `main.typ` and every `/@src/*.typ`).
+    pub maps: HashMap<FileId, SourceMap>,
     /// Things the compiler noticed (missing images, unknown fonts…).
     pub problems: Vec<String>,
-    /// Opacity and outlining, by the number in an `mt-fx-<n>` label.
-    pub effects: Vec<crate::effects::Effect>,
-    /// Fixed-height text frames checked for overflow after layout, by the number in an `mt-ov-<n>` label.
-    pub overflows: Vec<(String, f64)>,
+    /// Opacity, outlining and clipping, keyed by `<mt-fx-{key:016x}>`.
+    pub effects: HashMap<u64, crate::effects::Effect>,
+    /// Fixed-height text frames checked for overflow after layout, keyed by `<mt-ov-{key:016x}>`.
+    pub overflows: HashMap<u64, (String, f64)>,
+    /// Lazy raster image specs keyed by `hash128(placeholder_svg_bytes)`.
+    pub lazy_images: HashMap<u128, LazyImageSpec>,
+    /// Virtual `/@mt/...` paths referenced by this build (for pruning stale entries).
+    pub virt_keys: HashSet<String>,
+}
+
+impl Generated {
+    /// Concatenates the prelude, design, main header, and item chunks into a single
+    /// readable Typst source string with merged `NodeRange`s (used by `source_export` and `source_of`).
+    pub fn full_source_with_nodes(&self) -> (String, Vec<NodeRange>) {
+        let mut text = String::with_capacity(PRELUDE.len() + self.main.len() + self.files.iter().map(|f| f.source.len()).sum::<usize>());
+        let mut nodes = Vec::new();
+        text.push_str(PRELUDE);
+        text.push('\n');
+        // Include main header lines (skip `#import` and `#include` glue lines).
+        for line in self.main.lines() {
+            if !line.starts_with("#import \"/@src/") && !line.starts_with("#include \"/@src/") {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        for f in &self.files {
+            let base = text.len();
+            text.push_str(&f.source);
+            text.push('\n');
+            if let Some(m) = self.maps.get(&f.id) {
+                for n in m.nodes() {
+                    nodes.push(NodeRange {
+                        id: n.id.clone(),
+                        kind: n.kind,
+                        src: (n.src.start + base)..(n.src.end + base),
+                        placed: n.placed,
+                    });
+                }
+            }
+        }
+        (text, nodes)
+    }
+
+    pub fn full_source(&self) -> String {
+        self.full_source_with_nodes().0
+    }
+
+    pub fn map_for(&self, id: FileId) -> Option<&SourceMap> {
+        self.maps.get(&id)
+    }
+
+    /// Extra `(FileId, source)` pairs for `MtWorld::from_sources` / `update_sources`.
+    pub fn extra_sources(&self) -> Vec<(FileId, String)> {
+        self.files.iter().map(|f| (f.id, f.source.clone())).collect()
+    }
 }
 
 /// Maps byte offsets in the generated source back to nodes, and to offsets
@@ -183,13 +251,12 @@ pub(crate) fn pdf_attach_stmt(
     format!("#pdf.attach({})\n", args.join(", "))
 }
 
-/// Generates the Typst program for `doc`, whose pictures and drawings are in `files`.
+/// Generates the split multi-file Typst program for `doc`, whose pictures and
+/// drawings are in `files`. Does NOT clear `virt` upfront so unchanged virtual
+/// files keep their `Bytes`/`LazyHash` identity; callers prune via `virt.retain_keys(&gen.virt_keys)`.
 pub fn generate(doc: &Document, fonts: &Fonts, virt: &Virtual, files: &Files) -> Generated {
-    virt.clear();
-    let mut g = Gen::new(doc, fonts, virt, files);
-    g.document();
-    g.segments_sorted();
-    Generated { source: g.out, map: g.map, problems: g.problems, effects: g.effects, overflows: g.overflows }
+    let g = Gen::new(doc, fonts, virt, files);
+    g.document()
 }
 
 pub(crate) struct Gen<'a> {
@@ -206,7 +273,7 @@ pub(crate) struct Gen<'a> {
     spans: IndexMap<String, String>,
     metrics: HashMap<(String, u16, bool), VMetrics>,
     pub anchors: usize,
-    pub files: usize,
+    pub chunk_tag: String,
     pub depth: usize,
     /// The note column of the master the current flow runs on.
     pub notes: Option<matenadar_model::style::NoteColumn>,
@@ -225,8 +292,10 @@ pub(crate) struct Gen<'a> {
     /// In the paragraph being written, the plain-text offset of a space that
     /// must not break (the last two words of a `wrap: pretty` paragraph).
     pub nbsp_at: Option<usize>,
-    pub effects: Vec<crate::effects::Effect>,
-    pub overflows: Vec<(String, f64)>,
+    pub effects: HashMap<u64, crate::effects::Effect>,
+    pub overflows: HashMap<u64, (String, f64)>,
+    pub lazy_images: HashMap<u128, LazyImageSpec>,
+    pub virt_keys: HashSet<String>,
     /// Hyphenation exceptions: a lowercase word and the character counts
     /// before its allowed breaks.
     pub hyphenation: HashMap<String, Vec<usize>>,
@@ -251,6 +320,8 @@ pub(crate) struct Gen<'a> {
     pub page_geom: Option<PageGeom>,
     /// Some figure is a full-bleed plate, whose page hides the master's elements.
     pub bleed_plates: bool,
+    /// Memoized Rust-side balanced paragraph widths keyed by `(style, width, text)` hash.
+    pub balance_cache: HashMap<u128, Option<f64>>,
 }
 
 /// A page's trim and safe zone, in points.
@@ -300,7 +371,7 @@ impl<'a> Gen<'a> {
             spans: IndexMap::new(),
             metrics: HashMap::new(),
             anchors: 0,
-            files: 0,
+            chunk_tag: String::new(),
             depth: 0,
             notes: None,
             labels: true,
@@ -309,8 +380,10 @@ impl<'a> Gen<'a> {
             splices: Vec::new(),
             tracked: uses_tracking(doc),
             nbsp_at: None,
-            effects: Vec::new(),
-            overflows: Vec::new(),
+            effects: HashMap::new(),
+            overflows: HashMap::new(),
+            lazy_images: HashMap::new(),
+            virt_keys: HashSet::new(),
             hyphenation: exceptions(doc),
             hyphenating: false,
             resolved: HashMap::new(),
@@ -323,6 +396,7 @@ impl<'a> Gen<'a> {
             master_now: None,
             page_geom: None,
             bleed_plates: matenadar_model::walk::has_bleed_plates(doc),
+            balance_cache: HashMap::new(),
         }
     }
 
@@ -331,10 +405,20 @@ impl<'a> Gen<'a> {
     }
 
     /// `body` (a Typst expression) in a labelled box that the effects pass
-    /// will find after layout.
+    /// will find after layout. Content-addressed so inserting/removing an effect
+    /// never shifts labels on untouched pages.
     pub fn with_effect(&mut self, body: &str, effect: crate::effects::Effect) -> String {
-        self.effects.push(effect);
-        format!("[#box({body})<mt-fx-{}>]", self.effects.len() - 1)
+        let clip_hash = effect.clip.as_ref().map(|c| typst::utils::hash128(&format!("{c:?}")));
+        let key = typst::utils::hash128(&(effect.opacity.to_bits(), effect.outline, clip_hash)) as u64;
+        self.effects.entry(key).or_insert(effect);
+        format!("[#box({body})<mt-fx-{key:016x}>]")
+    }
+
+    /// Registers an overflow check spec and returns its stable `<mt-ov-{key:016x}>` label suffix.
+    pub fn register_overflow(&mut self, id: String, limit: f64) -> String {
+        let key = typst::utils::hash128(&(&id, limit.to_bits())) as u64;
+        self.overflows.insert(key, (id, limit));
+        format!("{key:016x}")
     }
 
     pub fn map_mark(&self) -> MapMark {
@@ -438,53 +522,18 @@ impl<'a> Gen<'a> {
 
     // ---- The document ----
 
-    fn document(&mut self) {
+    fn document(mut self) -> Generated {
         let doc = self.doc;
-        self.raw(PRELUDE);
-        let mut doc_args = vec![format!("title: {}", str_lit(&doc.meta.title))];
-        if let Some(a) = doc.meta.author.as_deref().filter(|s| !s.is_empty()) {
-            doc_args.push(format!("author: {}", str_lit(a)));
-        }
-        if let Some(s) = doc.meta.subject.as_deref().filter(|s| !s.is_empty()) {
-            doc_args.push(format!("description: {}", str_lit(s)));
-        }
-        if !doc.meta.keywords.is_empty() {
-            let kws: Vec<String> = doc.meta.keywords.iter().map(|k| str_lit(k)).collect();
-            doc_args.push(format!("keywords: ({},)", kws.join(", ")));
-        }
-        self.raw(&format!("\n#set document({})\n", doc_args.join(", ")));
-        if let Some(lang) = doc.meta.lang.as_deref().filter(|s| !s.trim().is_empty()) {
-            let mut parts = lang.trim().splitn(2, '-');
-            let l = parts.next().unwrap_or("en");
-            match parts.next() {
-                Some(r) if r.len() == 2 && r.chars().all(|c| c.is_ascii_alphabetic()) => {
-                    self.raw(&format!("#set text(lang: {}, region: {})\n", str_lit(l), str_lit(&r.to_ascii_uppercase())));
-                }
-                _ => self.raw(&format!("#set text(lang: {})\n", str_lit(l))),
-            }
-        }
-        if let Some(pdf) = &doc.pdf {
-            for att in &pdf.attachments {
-                match self.assets.read(&att.src) {
-                    Some(bytes) => {
-                        let vpath = self.file("bin", bytes.to_vec());
-                        self.raw(&pdf_attach_stmt(&att.name, &vpath, att.mime.as_deref(), att.description.as_deref(), att.relationship.as_deref()));
-                    }
-                    None => self.problem(format!("missing file \"{}\"", att.src)),
-                }
-            }
-        }
-        // Blank pages inserted to start a section on the right side take
-        // the first master's size.
-        if let Some(m) = self.first_master() {
-            let (w, h) = (m.width.unwrap_or(Length::Pt(432.0)), m.height.unwrap_or(Length::Pt(648.0)));
-            let h = if m.grow == Some(true) { "auto".to_string() } else { h.typst() };
-            let bleed = self.bleed(&m);
-            self.raw(&format!("#set page(width: {}, height: {h}, bleed: {bleed}, margin: 0pt)\n", w.typst()));
-        }
+        let mut main = String::with_capacity(4096);
+        let mut files: Vec<GeneratedFile> = Vec::new();
+        let mut maps: HashMap<FileId, SourceMap> = HashMap::new();
+
+        // 1. Generate `/@src/design.typ` (styles, spans, masters).
+        self.out.clear();
+        self.map = SourceMap::default();
+        self.raw("#import \"/@src/prelude.typ\": *\n");
         let base = self.style_dict(&doc.design.style(""), false);
-        self.raw(&format!("#let mt-base = {base}\n#set text(..mt-base.text)\n"));
-        // Every named style and character style, defined once.
+        self.raw(&format!("#let mt-base = {base}\n"));
         let names: Vec<String> = doc.design.styles.keys().cloned().collect();
         for (i, name) in names.iter().enumerate() {
             let dict = self.style_dict(&doc.design.style(name), false);
@@ -498,188 +547,321 @@ impl<'a> Gen<'a> {
             self.raw(&format!("#let mt-sp-{i} = {dict}\n"));
             self.spans.insert(name.clone(), format!("mt-sp-{i}"));
         }
-
         let masters: Vec<String> = doc.design.masters.keys().cloned().collect();
         for (i, name) in masters.iter().enumerate() {
             let m = doc.design.master(name).unwrap_or_default();
             let dict = self.master_dict(&m);
             self.raw(&format!("#let mt-m-{i} = {dict}\n"));
         }
+        self.segments_sorted();
+        let design_path = "/@src/design.typ".to_string();
+        let design_id = source_file_id(&design_path);
+        let design_map = std::mem::take(&mut self.map);
+        let design_src = std::mem::take(&mut self.out);
+        maps.insert(design_id, SourceMap::default());
+        files.push(GeneratedFile { id: design_id, path: design_path, source: design_src, map: design_map });
 
-        let mut numbering = "1".to_string();
-        let mut open_master: Option<String> = None;
-        for (idx, item) in doc.content.iter().enumerate() {
-            match item {
-                Item::Section(s) => {
-                    if let Some(n) = &s.numbering {
-                        numbering = n.clone();
-                    }
-                    let cont = s.start.as_deref() == Some("continue") && open_master.as_deref() == Some(s.master.as_str());
-                    if !cont {
-                        if open_master.is_some() {
-                            self.raw("]\n");
-                        }
-                        self.start_break(idx, s.start.as_deref());
-                        let mi = masters.iter().position(|m| m == &s.master).unwrap_or(0);
-                        let m = doc.design.master(&s.master).unwrap_or_default();
-                        let gutter = m.gutter.map(|g| g.typst()).unwrap_or_else(|| "12pt".into());
-                        self.raw(&format!("#page(..mt-m-{mi})[#set columns(gutter: {gutter})\n"));
-                        self.notes = m.notes.clone();
-                        open_master = Some(s.master.clone());
-                    }
-                    self.master_now = doc.design.master(&s.master);
-                    let start = self.out.len();
-                    self.raw(&format!(
-                        "#mt-sec((id: {}, kind: \"section\", title: {}, vars: {}, numbering: {}))",
-                        str_lit(&s.id),
-                        str_lit(s.title.as_deref().unwrap_or("")),
-                        vars(&s.vars),
-                        str_lit(&numbering)
-                    ));
-                    self.label(Some(&s.id));
-                    if let Some(n) = s.page_from {
-                        self.raw(&format!("#counter(page).update({n})"));
-                    }
-                    self.raw("\n");
-                    let style = s
-                        .style
-                        .clone()
-                        .or_else(|| doc.design.master(&s.master).and_then(|m| m.style))
-                        .or_else(|| doc.design.styles.contains_key("body").then(|| "body".to_string()));
-                    let st = match style.as_deref() {
-                        Some(name) => self.style_var(name),
-                        None => "mt-base".to_string(),
-                    };
-                    self.flow(&s.flow, &st, false);
-                    self.raw(&format!("#mt-end({})\n", str_lit(&s.id)));
-                    self.node(Some(&s.id), "section", start);
+        // 2. Build `main.typ` header (document metadata, language, attachments, default page & text).
+        main.push_str("#import \"/@src/prelude.typ\": *\n#import \"/@src/design.typ\": *\n");
+        let mut doc_args = vec![format!("title: {}", str_lit(&doc.meta.title))];
+        if let Some(a) = doc.meta.author.as_deref().filter(|s| !s.is_empty()) {
+            doc_args.push(format!("author: {}", str_lit(a)));
+        }
+        if let Some(s) = doc.meta.subject.as_deref().filter(|s| !s.is_empty()) {
+            doc_args.push(format!("description: {}", str_lit(s)));
+        }
+        if !doc.meta.keywords.is_empty() {
+            let kws: Vec<String> = doc.meta.keywords.iter().map(|k| str_lit(k)).collect();
+            doc_args.push(format!("keywords: ({},)", kws.join(", ")));
+        }
+        main.push_str(&format!("#set document({})\n", doc_args.join(", ")));
+        if let Some(lang) = doc.meta.lang.as_deref().filter(|s| !s.trim().is_empty()) {
+            let mut parts = lang.trim().splitn(2, '-');
+            let l = parts.next().unwrap_or("en");
+            match parts.next() {
+                Some(r) if r.len() == 2 && r.chars().all(|c| c.is_ascii_alphabetic()) => {
+                    main.push_str(&format!("#set text(lang: {}, region: {})\n", str_lit(l), str_lit(&r.to_ascii_uppercase())));
                 }
-                Item::Page(p) => {
-                    if let Some(n) = &p.numbering {
-                        numbering = n.clone();
+                _ => main.push_str(&format!("#set text(lang: {})\n", str_lit(l))),
+            }
+        }
+        if let Some(pdf) = &doc.pdf {
+            for att in &pdf.attachments {
+                match self.assets.read(&att.src) {
+                    Some(bytes) => {
+                        let vpath = self.file("bin", bytes.to_vec());
+                        main.push_str(&pdf_attach_stmt(&att.name, &vpath, att.mime.as_deref(), att.description.as_deref(), att.relationship.as_deref()));
                     }
-                    if open_master.take().is_some() {
-                        self.raw("]\n");
-                    }
-                    self.start_break(idx, p.start.as_deref());
-                    let master_name = p.master.clone().or_else(|| masters.first().cloned()).unwrap_or_default();
-                    let mi = masters.iter().position(|m| m == &master_name).unwrap_or(0);
-                    let mut over = vec!["margin: 0pt".to_string(), "columns: 1".to_string()];
-                    if !p.layers.unwrap_or(false) {
-                        over.push("background: none".into());
-                        over.push("foreground: none".into());
-                    }
-                    if let Some(f) = &p.fill {
-                        over.push(format!("fill: {}", self.pal.fill(f)));
-                    }
-                    let start = self.out.len();
-                    // A repeated page is one page in a loop, each time with its own vars.
-                    let times = p.repeat.as_ref().map(|r| repeat_vars(&p.id, r, &mut self.problems));
-                    if let Some(list) = &times {
-                        self.raw(&format!("#for mt-v in ({},) [", list.join(", ")));
-                    }
-                    self.raw(&format!("#page(..(mt-m-{mi} + ({})))[", over.join(", ")));
-                    self.raw(&format!(
-                        "#mt-sec((id: {}, kind: \"page\", title: {}, vars: {}{}, numbering: {}))",
-                        str_lit(&p.id),
-                        str_lit(p.title.as_deref().unwrap_or("")),
-                        vars(&p.vars),
-                        if times.is_some() { " + mt-v" } else { "" },
-                        str_lit(&numbering)
-                    ));
-                    if times.is_some() {
-                        self.raw("#if mt-v.n == \"1\" [");
-                    }
-                    self.label(Some(&p.id));
-                    if let Some(n) = p.page_from {
-                        self.raw(&format!("#counter(page).update({n})"));
-                    }
-                    if times.is_some() {
-                        self.raw("]");
-                    }
-                    self.raw("\n");
-                    let geom = doc.design.master(&master_name).map(|m| PageGeom::of(&m));
-                    for e in &p.elements {
-                        self.page_geom = geom.clone();
-                        self.element(e, false);
-                    }
-                    self.page_geom = None;
-                    self.raw(&format!("#mt-end({})]\n", str_lit(&p.id)));
-                    if times.is_some() {
-                        self.raw("]\n");
-                    }
-                    self.node(Some(&p.id), "page", start);
-                }
-                Item::Spread(s) => {
-                    if let Some(n) = &s.numbering {
-                        numbering = n.clone();
-                    }
-                    if open_master.take().is_some() {
-                        self.raw("]\n");
-                    }
-                    // A spread opens on a verso, so its pages face each other.
-                    self.raw(if idx == 0 { "#pagebreak(to: \"even\")\n" } else { "#pagebreak(weak: true, to: \"even\")\n" });
-                    let master_name = s.master.clone().or_else(|| masters.first().cloned()).unwrap_or_default();
-                    let mi = masters.iter().position(|m| m == &master_name).unwrap_or(0);
-                    let m = doc.design.master(&master_name).unwrap_or_default();
-                    let mut over = vec!["margin: 0pt".to_string(), "columns: 1".to_string()];
-                    if !s.layers.unwrap_or(false) {
-                        over.push("background: none".into());
-                        over.push("foreground: none".into());
-                    }
-                    if let Some(f) = &s.fill {
-                        over.push(format!("fill: {}", self.pal.fill(f)));
-                    }
-                    let page = format!("#page(..(mt-m-{mi} + ({})))[", over.join(", "));
-                    let geom = PageGeom::of(&m);
-                    let start = self.out.len();
-                    for recto in [false, true] {
-                        self.raw(&page);
-                        if !recto {
-                            self.raw(&format!(
-                                "#mt-sec((id: {}, kind: \"spread\", title: {}, vars: {}, numbering: {}))",
-                                str_lit(&s.id),
-                                str_lit(s.title.as_deref().unwrap_or("")),
-                                vars(&s.vars),
-                                str_lit(&numbering)
-                            ));
-                            self.label(Some(&s.id));
-                            if let Some(n) = s.page_from {
-                                self.raw(&format!("#counter(page).update({n})"));
-                            }
-                            self.raw("\n");
-                        }
-                        self.spread_part(s, &m, recto);
-                        for e in if recto { &s.right.elements } else { &s.left.elements } {
-                            self.page_geom = Some(geom.clone());
-                            self.element(e, false);
-                        }
-                        self.page_geom = None;
-                        if recto {
-                            self.raw(&format!("#mt-end({})", str_lit(&s.id)));
-                        }
-                        self.raw("]\n");
-                    }
-                    self.node(Some(&s.id), "spread", start);
+                    None => self.problem(format!("missing file \"{}\"", att.src)),
                 }
             }
         }
-        if open_master.is_some() {
-            self.raw("]\n");
+        // Blank pages inserted to start a section on the right side take the first master's size.
+        if let Some(m) = self.first_master() {
+            let (w, h) = (m.width.unwrap_or(Length::Pt(432.0)), m.height.unwrap_or(Length::Pt(648.0)));
+            let h = if m.grow == Some(true) { "auto".to_string() } else { h.typst() };
+            let bleed = self.bleed(&m);
+            main.push_str(&format!("#set page(width: {}, height: {h}, bleed: {bleed}, margin: 0pt)\n", w.typst()));
+        }
+        main.push_str("#set text(..mt-base.text)\n");
+
+        // 3. Group content into independent chunks (consecutive `start: "continue"` sections
+        // sharing the same master stay in one chunk; every other Section/Page/Spread gets its own file).
+        let mut chunks: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < doc.content.len() {
+            let start_i = i;
+            if let Item::Section(first_s) = &doc.content[i] {
+                let master = first_s.master.as_str();
+                i += 1;
+                while i < doc.content.len() {
+                    if let Item::Section(next_s) = &doc.content[i]
+                        && next_s.start.as_deref() == Some("continue")
+                        && next_s.master == master
+                    {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            chunks.push((start_i, i));
+        }
+
+        let mut numbering = "1".to_string();
+        let mut used_paths: HashSet<String> = HashSet::new();
+
+        for (start_idx, end_idx) in chunks {
+            let first_item = &doc.content[start_idx];
+            // Emit inter-chunk pagebreaks in `main.typ` so reordering/inserting earlier items
+            // does not change untouched item files.
+            match first_item {
+                Item::Section(s) => Self::push_start_break(&mut main, start_idx, s.start.as_deref()),
+                Item::Page(p) => Self::push_start_break(&mut main, start_idx, p.start.as_deref()),
+                Item::Spread(_) => {
+                    main.push_str(if start_idx == 0 {
+                        "#pagebreak(to: \"even\")\n"
+                    } else {
+                        "#pagebreak(weak: true, to: \"even\")\n"
+                    });
+                }
+            }
+
+            // Stable per-item file path keyed by the chunk's leading item id.
+            let id_hash = typst::utils::hash128(first_item.id()) as u64;
+            let mut chunk_path = format!("/@src/item-{id_hash:016x}.typ");
+            let mut suffix = 1usize;
+            while !used_paths.insert(chunk_path.clone()) {
+                chunk_path = format!("/@src/item-{id_hash:016x}-{suffix}.typ");
+                suffix += 1;
+            }
+            let chunk_id = source_file_id(&chunk_path);
+            self.chunk_tag = format!("{id_hash:x}");
+            self.anchors = 0;
+            self.out = String::with_capacity(4096);
+            self.map = SourceMap::default();
+            self.splices.clear();
+            self.raw("#import \"/@src/prelude.typ\": *\n#import \"/@src/design.typ\": *\n");
+
+            let mut open_master: Option<String> = None;
+            for item in &doc.content[start_idx..end_idx] {
+                match item {
+                    Item::Section(s) => {
+                        if let Some(n) = &s.numbering {
+                            numbering = n.clone();
+                        }
+                        let cont = s.start.as_deref() == Some("continue") && open_master.as_deref() == Some(s.master.as_str());
+                        if !cont {
+                            if open_master.is_some() {
+                                self.raw("]\n");
+                            }
+                            let mi = masters.iter().position(|m| m == &s.master).unwrap_or(0);
+                            let m = doc.design.master(&s.master).unwrap_or_default();
+                            let gutter = m.gutter.map(|g| g.typst()).unwrap_or_else(|| "12pt".into());
+                            self.raw(&format!("#page(..mt-m-{mi})[#set columns(gutter: {gutter})\n"));
+                            self.notes = m.notes.clone();
+                            open_master = Some(s.master.clone());
+                        }
+                        self.master_now = doc.design.master(&s.master);
+                        let start = self.out.len();
+                        self.raw(&format!(
+                            "#mt-sec((id: {}, kind: \"section\", title: {}, vars: {}, numbering: {}))",
+                            str_lit(&s.id),
+                            str_lit(s.title.as_deref().unwrap_or("")),
+                            vars(&s.vars),
+                            str_lit(&numbering)
+                        ));
+                        self.label(Some(&s.id));
+                        if let Some(n) = s.page_from {
+                            self.raw(&format!("#counter(page).update({n})"));
+                        }
+                        self.raw("\n");
+                        let style = s
+                            .style
+                            .clone()
+                            .or_else(|| doc.design.master(&s.master).and_then(|m| m.style))
+                            .or_else(|| doc.design.styles.contains_key("body").then(|| "body".to_string()));
+                        let st = match style.as_deref() {
+                            Some(name) => self.style_var(name),
+                            None => "mt-base".to_string(),
+                        };
+                        let sec_w = self.master_now.as_ref().and_then(|m| {
+                            if m.columns.unwrap_or(1) <= 1 {
+                                let g = PageGeom::of(m);
+                                Some((g.w - g.margins[2] - g.margins[3]).max(0.0))
+                            } else {
+                                None
+                            }
+                        });
+                        self.flow_with_width(&s.flow, &st, false, sec_w);
+                        self.raw(&format!("#mt-end({})\n", str_lit(&s.id)));
+                        self.node(Some(&s.id), "section", start);
+                    }
+                    Item::Page(p) => {
+                        if let Some(n) = &p.numbering {
+                            numbering = n.clone();
+                        }
+                        let master_name = p.master.clone().or_else(|| masters.first().cloned()).unwrap_or_default();
+                        let mi = masters.iter().position(|m| m == &master_name).unwrap_or(0);
+                        let mut over = vec!["margin: 0pt".to_string(), "columns: 1".to_string()];
+                        if !p.layers.unwrap_or(false) {
+                            over.push("background: none".into());
+                            over.push("foreground: none".into());
+                        }
+                        if let Some(f) = &p.fill {
+                            over.push(format!("fill: {}", self.pal.fill(f)));
+                        }
+                        let start = self.out.len();
+                        let times = p.repeat.as_ref().map(|r| repeat_vars(&p.id, r, &mut self.problems));
+                        if let Some(list) = &times {
+                            self.raw(&format!("#for mt-v in ({},) [", list.join(", ")));
+                        }
+                        self.raw(&format!("#page(..(mt-m-{mi} + ({})))[", over.join(", ")));
+                        self.raw(&format!(
+                            "#mt-sec((id: {}, kind: \"page\", title: {}, vars: {}{}, numbering: {}))",
+                            str_lit(&p.id),
+                            str_lit(p.title.as_deref().unwrap_or("")),
+                            vars(&p.vars),
+                            if times.is_some() { " + mt-v" } else { "" },
+                            str_lit(&numbering)
+                        ));
+                        if times.is_some() {
+                            self.raw("#if mt-v.n == \"1\" [");
+                        }
+                        self.label(Some(&p.id));
+                        if let Some(n) = p.page_from {
+                            self.raw(&format!("#counter(page).update({n})"));
+                        }
+                        if times.is_some() {
+                            self.raw("]");
+                        }
+                        self.raw("\n");
+                        let geom = doc.design.master(&master_name).map(|m| PageGeom::of(&m));
+                        for e in &p.elements {
+                            self.page_geom = geom.clone();
+                            self.element(e, false);
+                        }
+                        self.page_geom = None;
+                        self.raw(&format!("#mt-end({})]\n", str_lit(&p.id)));
+                        if times.is_some() {
+                            self.raw("]\n");
+                        }
+                        self.node(Some(&p.id), "page", start);
+                    }
+                    Item::Spread(s) => {
+                        if let Some(n) = &s.numbering {
+                            numbering = n.clone();
+                        }
+                        let master_name = s.master.clone().or_else(|| masters.first().cloned()).unwrap_or_default();
+                        let mi = masters.iter().position(|m| m == &master_name).unwrap_or(0);
+                        let m = doc.design.master(&master_name).unwrap_or_default();
+                        let mut over = vec!["margin: 0pt".to_string(), "columns: 1".to_string()];
+                        if !s.layers.unwrap_or(false) {
+                            over.push("background: none".into());
+                            over.push("foreground: none".into());
+                        }
+                        if let Some(f) = &s.fill {
+                            over.push(format!("fill: {}", self.pal.fill(f)));
+                        }
+                        let page = format!("#page(..(mt-m-{mi} + ({})))[", over.join(", "));
+                        let geom = PageGeom::of(&m);
+                        let start = self.out.len();
+                        for recto in [false, true] {
+                            self.raw(&page);
+                            if !recto {
+                                self.raw(&format!(
+                                    "#mt-sec((id: {}, kind: \"spread\", title: {}, vars: {}, numbering: {}))",
+                                    str_lit(&s.id),
+                                    str_lit(s.title.as_deref().unwrap_or("")),
+                                    vars(&s.vars),
+                                    str_lit(&numbering)
+                                ));
+                                self.label(Some(&s.id));
+                                if let Some(n) = s.page_from {
+                                    self.raw(&format!("#counter(page).update({n})"));
+                                }
+                                self.raw("\n");
+                            }
+                            self.spread_part(s, &m, recto);
+                            for e in if recto { &s.right.elements } else { &s.left.elements } {
+                                self.page_geom = Some(geom.clone());
+                                self.element(e, false);
+                            }
+                            self.page_geom = None;
+                            if recto {
+                                self.raw(&format!("#mt-end({})", str_lit(&s.id)));
+                            }
+                            self.raw("]\n");
+                        }
+                        self.node(Some(&s.id), "spread", start);
+                    }
+                }
+            }
+            if open_master.is_some() {
+                self.raw("]\n");
+            }
+            self.segments_sorted();
+            let chunk_map = std::mem::take(&mut self.map);
+            let chunk_src = std::mem::take(&mut self.out);
+            main.push_str(&format!("#include {}\n", str_lit(&chunk_path)));
+            files.push(GeneratedFile { id: chunk_id, path: chunk_path, source: chunk_src, map: chunk_map });
+        }
+
+        // Populate `maps` by FileId by cloning lightweight references or moving maps from `files`?
+        // Keep `maps` as the authoritative lookup table and keep `files` holding empty map?
+        // Actually we need `files` to keep `nodes` for `source_export`, so clone `SourceMap`?
+        // Better: move `map` into `maps` and let `full_source_with_nodes` read `self.maps.get(&f.id)`.
+        for f in &mut files {
+            let m = std::mem::take(&mut f.map);
+            maps.insert(f.id, m);
+        }
+        maps.insert(source_file_id("main.typ"), SourceMap::default());
+
+        Generated {
+            main,
+            files,
+            maps,
+            problems: self.problems,
+            effects: self.effects,
+            overflows: self.overflows,
+            lazy_images: self.lazy_images,
+            virt_keys: self.virt_keys,
         }
     }
 
-    fn start_break(&mut self, idx: usize, start: Option<&str>) {
+    fn push_start_break(out: &mut String, idx: usize, start: Option<&str>) {
         if idx == 0 {
             // The first page is a recto; to open on a verso, leave it blank.
             if start == Some("verso") {
-                self.raw("#pagebreak(to: \"even\")\n");
+                out.push_str("#pagebreak(to: \"even\")\n");
             }
             return;
         }
         match start {
-            Some("recto") => self.raw("#pagebreak(weak: true, to: \"odd\")\n"),
-            Some("verso") => self.raw("#pagebreak(weak: true, to: \"even\")\n"),
+            Some("recto") => out.push_str("#pagebreak(weak: true, to: \"odd\")\n"),
+            Some("verso") => out.push_str("#pagebreak(weak: true, to: \"even\")\n"),
             _ => {}
         }
     }

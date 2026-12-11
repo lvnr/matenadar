@@ -128,22 +128,30 @@ impl Document {
             let inverse = apply_value(&mut root, op).map_err(|e| if ops.len() > 1 { OpError(format!("operation {}: {e}", i + 1)) } else { e })?;
             inverses.push(inverse);
         }
-        let text = serde_json::to_string(&root).map_err(|e| OpError(e.to_string()))?;
-        let doc = Document::from_json(&text).map_err(|e| OpError(format!("the change would leave the document malformed: {e}")))?;
+        let needs_kept_check = ops.iter().any(|op| {
+            matches!(op, Op::Set { value, .. }
+                if !matches!(value, Value::Null | Value::Bool(false))
+                    && !value.as_array().is_some_and(Vec::is_empty)
+                    && !value.as_object().is_some_and(|o| o.is_empty())
+                    && value.as_str() != Some(""))
+        });
+        let doc = Document::from_value(root).map_err(|e| OpError(format!("the change would leave the document malformed: {e}")))?;
         // A field the node doesn't have is dropped when the document is read: the setting would change
         // nothing, and its inverse would find nothing to undo. Refused, naming it.
-        let kept = serde_json::to_value(&doc).map_err(|e| OpError(e.to_string()))?;
-        for (i, (op, inverse)) in ops.iter().zip(&inverses).enumerate() {
-            let (Op::Set { path, value, .. }, Op::Set { node, .. } | Op::Unset { node, .. }) = (op, inverse) else { continue };
-            // What the model leaves out when written (none, empty, false) is not missing.
-            if matches!(value, Value::Null | Value::Bool(false)) || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(|o| o.is_empty()) || value.as_str() == Some("") {
-                continue;
-            }
-            if let Ok(base) = resolve(&kept, node)
-                && kept.pointer(&format!("{base}{path}")).is_none()
-            {
-                let at = if ops.len() > 1 { format!("operation {}: ", i + 1) } else { String::new() };
-                return err(format!("{at}{path} is not a field this node keeps (a paragraph's or heading's own settings go under /set)"));
+        if needs_kept_check {
+            let kept = serde_json::to_value(&doc).map_err(|e| OpError(e.to_string()))?;
+            for (i, (op, inverse)) in ops.iter().zip(&inverses).enumerate() {
+                let (Op::Set { path, value, .. }, Op::Set { node, .. } | Op::Unset { node, .. }) = (op, inverse) else { continue };
+                // What the model leaves out when written (none, empty, false) is not missing.
+                if matches!(value, Value::Null | Value::Bool(false)) || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(|o| o.is_empty()) || value.as_str() == Some("") {
+                    continue;
+                }
+                if let Ok(base) = resolve(&kept, node)
+                    && kept.pointer(&format!("{base}{path}")).is_none()
+                {
+                    let at = if ops.len() > 1 { format!("operation {}: ", i + 1) } else { String::new() };
+                    return err(format!("{at}{path} is not a field this node keeps (a paragraph's or heading's own settings go under /set)"));
+                }
             }
         }
         Ok((doc, inverses))

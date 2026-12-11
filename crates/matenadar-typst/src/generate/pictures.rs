@@ -16,6 +16,19 @@ type Toned = ((String, u128, String), Vec<u8>, &'static str);
 /// What the cache of filtered pictures may hold, in bytes.
 const TONED_BYTES: usize = 192 << 20;
 
+/// Clears cached filtered/faded pictures (called by `evict_cache`).
+pub fn clear_caches() {
+    if let Some(c) = TONED_CACHE.get()
+        && let Ok(mut guard) = c.lock()
+    {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    super::elements::clear_faded_cache();
+}
+
+static TONED_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<Toned>>> = std::sync::OnceLock::new();
+
 impl Gen<'_> {
     /// The filter a raster picture is drawn with: its own, or the book's
     /// (`print.filter`), unless that changes nothing.
@@ -30,24 +43,14 @@ impl Gen<'_> {
     /// `path` (an asset) with `filter` applied and its alpha scaled by
     /// `opacity`, as a file the compiler serves; `None` when it can't be read.
     pub fn toned(&mut self, path: &str, filter: &Filter, opacity: f64) -> Option<String> {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<Toned>>> = std::sync::OnceLock::new();
         let spec = format!("{}|{}", serde_json::to_string(filter).unwrap_or_default(), (opacity * 1000.0).round());
         let key = (path.to_string(), self.assets.version(path)?, spec);
-        let cache = CACHE.get_or_init(Default::default);
+        let cache = TONED_CACHE.get_or_init(Default::default);
         if let Some((_, data, ext)) = cache.lock().ok()?.iter().find(|(k, _, _)| *k == key).cloned() {
             return Some(self.file(ext, data));
         }
         let bytes = self.assets.read(path)?;
-        let (mut data, mut ext) = crate::tone::apply(&bytes, filter)?;
-        if opacity < 1.0 {
-            let mut img = image::load_from_memory(&data).ok()?.to_luma_alpha8();
-            for px in img.pixels_mut() {
-                px.0[1] = (px.0[1] as f64 * opacity).round() as u8;
-            }
-            data.clear();
-            image::DynamicImage::ImageLumaA8(img).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).ok()?;
-            ext = "png";
-        }
+        let (data, ext) = crate::tone::apply_with_opacity(&bytes, Some(filter), opacity)?;
         if let Ok(mut c) = cache.lock() {
             c.push((key, data.clone(), ext));
             let mut total: usize = c.iter().map(|e| e.1.len()).sum();
@@ -58,14 +61,48 @@ impl Gen<'_> {
         Some(self.file(ext, data))
     }
 
-    /// A picture's path as the compiler should draw it: the asset, or its
-    /// filtered copy.
+    /// Returns a lazy dimension-exact SVG placeholder path for any valid raster
+    /// asset (deferring decoding, filtering, and opacity until page render or
+    /// PDF export), or falls back to the eager path for SVGs / unreadable headers.
+    pub fn picture_with_opacity(&mut self, path: &str, own: Option<&Filter>, opacity: f64) -> String {
+        if path.to_lowercase().ends_with(".svg") {
+            if opacity < 1.0 {
+                return self.faded(path, opacity).unwrap_or_else(|| path.to_string());
+            }
+            return path.to_string();
+        }
+        let filter = self.filter_for(own, path);
+        if let Some(info) = self.assets.header_info(path) {
+            let version = self.assets.version(path).unwrap_or(0);
+            let filter_str = filter.as_ref().and_then(|f| serde_json::to_string(f).ok()).unwrap_or_default();
+            let op_milli = (opacity * 1000.0).round() as i64;
+            let spec_id = typst::utils::hash128(&(path, version, &filter_str, op_milli, info.width, info.height));
+            let spec = crate::lazy_images::LazyImageSpec {
+                path: path.to_string(),
+                width: info.width,
+                height: info.height,
+                dpi: info.dpi,
+                filter,
+                opacity,
+                version,
+            };
+            let svg = crate::lazy_images::placeholder_svg(&spec, spec_id);
+            let svg_hash = typst::utils::hash128(&svg);
+            self.lazy_images.insert(svg_hash, spec);
+            return self.file("svg", svg);
+        }
+        match filter {
+            Some(f) => self.toned(path, &f, opacity).unwrap_or_else(|| path.to_string()),
+            None if opacity < 1.0 => self.faded(path, opacity).unwrap_or_else(|| path.to_string()),
+            None => path.to_string(),
+        }
+    }
+
+    /// A picture's path as the compiler should draw it: a lazy placeholder for
+    /// rasters, or the asset / filtered copy otherwise.
     pub fn picture(&mut self, src: &str, own: Option<&Filter>) -> Option<String> {
         let path = self.asset(src)?;
-        match self.filter_for(own, &path) {
-            Some(f) => Some(self.toned(&path, &f, 1.0).unwrap_or(path)),
-            None => Some(path),
-        }
+        Some(self.picture_with_opacity(&path, own, 1.0))
     }
 
     /// One page of a spread: its part of the picture, from the bleed's
@@ -79,11 +116,14 @@ impl Gen<'_> {
         let own = side.src.is_some();
         let Some(src) = side.src.as_deref().or(s.src.as_deref()) else { return };
         let filter = side.filter.as_ref().or(s.filter.as_ref());
-        let Some(path) = self.picture(src, filter) else { return };
+        let Some(orig_path) = self.asset(src) else { return };
+        let path = self.picture_with_opacity(&orig_path, filter, 1.0);
         let crop = side.crop.or(if own { None } else { s.crop }).unwrap_or(Crop { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
         let (fx, fy) = side.focus.or(s.focus).unwrap_or((0.5, 0.5));
+        let (fx, fy) = (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0));
         // What the picture covers, and where this page's window starts in it.
         let half = b + pw;
+        let full_h = ph + 2.0 * b;
         let (total, from) = if own {
             (half, 0.0)
         } else {
@@ -91,21 +131,51 @@ impl Gen<'_> {
             let total = 2.0 * (half - g);
             (total, if recto { total - half } else { 0.0 })
         };
+        let px_x = if recto { 0.0 } else { -b };
+        let px_y = -b;
+        // Fast path: when header dimensions are known, compute exact placement in Rust
+        // (eliminating `context { measure(image(src)) }` introspection on every spread page).
+        if let Some(info) = self.assets.header_info(&orig_path)
+            && crop.w > 0.0
+            && crop.h > 0.0
+        {
+            let (nw, nh) = (info.width as f64, info.height as f64);
+            let (cw, ch) = (nw * crop.w, nh * crop.h);
+            let scale = (total / cw).max(full_h / ch);
+            let ox = (cw * scale - total) * fx;
+            let oy = (ch * scale - full_h) * fy;
+            let dx = -nw * crop.x * scale - ox - from;
+            let dy = -nh * crop.y * scale - oy;
+            let (sw, sh) = (nw * scale, nh * scale);
+            self.raw(&format!(
+                "#place(top + left, dx: {}pt, dy: {}pt, box(width: {}pt, height: {}pt, clip: true, place(top + left, dx: {}pt, dy: {}pt, image({}, width: {}pt, height: {}pt, fit: \"stretch\"))))\n",
+                num(px_x),
+                num(px_y),
+                num(half),
+                num(full_h),
+                num(dx),
+                num(dy),
+                str_lit(&path),
+                num(sw),
+                num(sh),
+            ));
+            return;
+        }
         self.raw(&format!(
             "#place(top + left, dx: {}pt, dy: {}pt, mt-spread-part({p}, ({}, {}, {}, {}), ({}, {}), ({}pt, {}pt), {}pt, ({}pt, {}pt), (w, h) => image({p}, width: w, height: h, fit: \"stretch\")))\n",
-            num(if recto { 0.0 } else { -b }),
-            num(-b),
+            num(px_x),
+            num(px_y),
             num(crop.x),
             num(crop.y),
             num(crop.w),
             num(crop.h),
-            num(fx.clamp(0.0, 1.0)),
-            num(fy.clamp(0.0, 1.0)),
+            num(fx),
+            num(fy),
             num(total),
-            num(ph + 2.0 * b),
+            num(full_h),
             num(from),
             num(half),
-            num(ph + 2.0 * b),
+            num(full_h),
             p = str_lit(&path),
         ));
     }

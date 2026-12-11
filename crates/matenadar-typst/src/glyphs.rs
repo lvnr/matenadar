@@ -387,40 +387,481 @@ fn round(v: f64) -> String {
     if r == 0.0 { "0".into() } else { format!("{r}") }
 }
 
-/// The pixel size of a PNG, JPEG, GIF or WebP file, from its header.
+/// Basic raster image metadata parsed directly from file headers without pixel decoding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: Option<f64>,
+    pub format: typst::visualize::ExchangeFormat,
+}
+
+/// The pixel size of a PNG, JPEG, GIF or WebP file, from its header (respecting EXIF orientation).
 pub fn image_size(data: &[u8]) -> Option<(u32, u32)> {
+    image_info(data).map(|i| (i.width, i.height))
+}
+
+/// Parses dimensions, DPI, and format from PNG, JPEG, GIF, or WebP headers without decoding pixels.
+pub fn image_info(data: &[u8]) -> Option<ImageInfo> {
+    use typst::visualize::ExchangeFormat;
     let be16 = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]) as u32;
     let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-    if data.starts_with(b"\x89PNG") && data.len() > 24 {
-        return Some((be32(&data[16..20]), be32(&data[20..24])));
+
+    // PNG
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.len() >= 33 && &data[12..16] == b"IHDR" {
+        let w = be32(&data[16..20]);
+        let h = be32(&data[20..24]);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let dpi = png_dpi(data);
+        return Some(ImageInfo { width: w, height: h, dpi, format: ExchangeFormat::Png });
     }
-    if data.starts_with(b"GIF") && data.len() > 10 {
-        return Some((u16::from_le_bytes([data[6], data[7]]) as u32, u16::from_le_bytes([data[8], data[9]]) as u32));
+
+    // GIF
+    if (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) && data.len() >= 10 {
+        let w = u16::from_le_bytes([data[6], data[7]]) as u32;
+        let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        return Some(ImageInfo { width: w, height: h, dpi: None, format: ExchangeFormat::Gif });
     }
-    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") && data.len() > 30 {
-        if &data[12..16] == b"VP8X" {
-            let w = 1 + (data[24] as u32 | (data[25] as u32) << 8 | (data[26] as u32) << 16);
-            let h = 1 + (data[27] as u32 | (data[28] as u32) << 8 | (data[29] as u32) << 16);
-            return Some((w, h));
+
+    // WebP (VP8X, VP8 , VP8L)
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") && data.len() >= 30 {
+        let chunk = &data[12..16];
+        let dims = if chunk == b"VP8X" {
+            let w = 1 + (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16));
+            let h = 1 + (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16));
+            Some((w, h))
+        } else if chunk == b"VP8 " && data.len() >= 30 && data[23..26] == [0x9d, 0x01, 0x2a] {
+            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3fff) as u32;
+            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3fff) as u32;
+            Some((w, h))
+        } else if chunk == b"VP8L" && data.len() >= 25 && data[20] == 0x2f {
+            let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            Some((w, h))
+        } else {
+            None
+        };
+        if let Some((w, h)) = dims
+            && w > 0
+            && h > 0
+        {
+            return Some(ImageInfo { width: w, height: h, dpi: None, format: ExchangeFormat::Webp });
         }
         return None;
     }
+
+    // JPEG (scan markers for SOF, APP0 JFIF DPI, APP1 EXIF orientation & DPI)
     if data.starts_with(&[0xFF, 0xD8]) {
         let mut i = 2;
-        while i + 9 < data.len() {
+        let mut dims: Option<(u32, u32)> = None;
+        let mut jfif_dpi: Option<f64> = None;
+        let mut exif_dpi: Option<f64> = None;
+        let mut swap_wh = false;
+        while i + 4 <= data.len() {
             if data[i] != 0xFF {
                 i += 1;
                 continue;
             }
-            let marker = data[i + 1];
-            let len = be16(&data[i + 2..i + 4]) as usize;
-            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
-                return Some((be16(&data[i + 7..i + 9]), be16(&data[i + 5..i + 7])));
+            while i < data.len() && data[i] == 0xFF {
+                i += 1;
             }
-            i += 2 + len;
+            if i >= data.len() {
+                break;
+            }
+            let marker = data[i];
+            i += 1;
+            // Standalone markers without length
+            if marker == 0xD9 || marker == 0xDA {
+                // EOI or SOS (image scan begins)
+                break;
+            }
+            if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+                continue;
+            }
+            if i + 2 > data.len() {
+                break;
+            }
+            let len = be16(&data[i..i + 2]) as usize;
+            if len < 2 || i + len > data.len() {
+                break;
+            }
+            let body = &data[i + 2..i + len];
+            match marker {
+                0xE0 if body.len() >= 12 && body.starts_with(b"JFIF\0") => {
+                    let units = body[7];
+                    let xd = be16(&body[8..10]) as f64;
+                    let yd = be16(&body[10..12]) as f64;
+                    let d = xd.max(yd);
+                    if d > 0.0 {
+                        if units == 1 {
+                            jfif_dpi = Some(d);
+                        } else if units == 2 {
+                            jfif_dpi = Some(d * 2.54);
+                        }
+                    }
+                }
+                0xE1 if body.len() >= 14 && body.starts_with(b"Exif\0\0") => {
+                    if let Some((ori, dpi)) = parse_exif_basic(&body[6..]) {
+                        if matches!(ori, Some(5..=8)) {
+                            swap_wh = true;
+                        }
+                        if dpi.is_some() {
+                            exif_dpi = dpi;
+                        }
+                    }
+                }
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF if body.len() >= 5 => {
+                    let h = be16(&body[1..3]);
+                    let w = be16(&body[3..5]);
+                    if w > 0 && h > 0 {
+                        dims = Some((w, h));
+                    }
+                }
+                _ => {}
+            }
+            i += len;
+        }
+        if let Some((w, h)) = dims {
+            let (width, height) = if swap_wh { (h, w) } else { (w, h) };
+            let dpi = exif_dpi.or(jfif_dpi).filter(|d| d.is_finite() && *d > 0.0);
+            return Some(ImageInfo { width, height, dpi, format: ExchangeFormat::Jpg });
         }
     }
     None
+}
+
+fn png_dpi(data: &[u8]) -> Option<f64> {
+    let mut i = 8;
+    while i + 12 <= data.len() {
+        let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+        let kind = &data[i + 4..i + 8];
+        if kind == b"IDAT" || kind == b"IEND" {
+            break;
+        }
+        if kind == b"pHYs" && len == 9 && i + 8 + 9 <= data.len() {
+            let b = &data[i + 8..i + 17];
+            if b[8] == 1 {
+                let x = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64;
+                let y = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as f64;
+                let d = x.max(y) * 0.0254;
+                if d > 0.0 && d.is_finite() {
+                    return Some(d);
+                }
+            }
+            return None;
+        }
+        i = i.checked_add(12)?.checked_add(len)?;
+    }
+    None
+}
+
+/// Parses IFD0 orientation (tag 0x0112) and resolution DPI (0x011A/0x011B/0x0128) from TIFF bytes.
+fn parse_exif_basic(tiff: &[u8]) -> Option<(Option<u16>, Option<f64>)> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b = tiff.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b = tiff.get(o..o + 4)?;
+        Some(if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd = u32_at(4)? as usize;
+    let count = u16_at(ifd)? as usize;
+    let mut orientation = None;
+    let mut x_res: Option<f64> = None;
+    let mut y_res: Option<f64> = None;
+    let mut unit: u16 = 2; // EXIF default: inches
+    for n in 0..count.min(128) {
+        let off = ifd.checked_add(2)?.checked_add(n * 12)?;
+        let tag = u16_at(off)?;
+        let typ = u16_at(off + 2)?;
+        let cnt = u32_at(off + 4)?;
+        match tag {
+            0x0112 if typ == 3 && cnt >= 1 => {
+                orientation = u16_at(off + 8);
+            }
+            0x0128 if typ == 3 && cnt >= 1 => {
+                if let Some(u) = u16_at(off + 8) {
+                    unit = u;
+                }
+            }
+            0x011A | 0x011B if typ == 5 && cnt >= 1 => {
+                let val_off = u32_at(off + 8)? as usize;
+                let num = u32_at(val_off)? as f64;
+                let den = u32_at(val_off + 4)? as f64;
+                if den > 0.0 && num > 0.0 {
+                    let v = num / den;
+                    if tag == 0x011A {
+                        x_res = Some(v);
+                    } else {
+                        y_res = Some(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let dpi = match (x_res, y_res) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+    .and_then(|v| match unit {
+        2 => Some(v),
+        3 => Some(v * 2.54),
+        _ => None,
+    });
+    Some((orientation, dpi))
+}
+
+/// One styled text run inside a hard-line for fast Rust-side balanced width calculation.
+pub struct BalanceRun<'a> {
+    pub text: String,
+    pub font: &'a Font,
+    pub size_pt: f64,
+    pub tracking_pt: f64,
+    pub features: Vec<String>,
+    pub variations: Vec<([u8; 4], f32)>,
+    /// Byte offsets in `text` of ASCII spaces that must NOT break (`wrap: pretty` / `~`).
+    pub nbsp_offsets: Vec<usize>,
+}
+
+/// Computes the balanced paragraph width (narrowest width in `<= avail_w` that keeps
+/// the same greedy line count as `avail_w`) directly via `rustybuzz`, matching
+/// `mt-balanced` without invoking Typst's `layout()` + `measure()` loop.
+/// Returns `None` if any character/font falls outside the fast LTR Latin path.
+pub fn balanced_width(hard_lines: &[Vec<BalanceRun<'_>>], avail_w: f64) -> Option<f64> {
+    if !avail_w.is_finite() || avail_w <= 1.0 {
+        return None;
+    }
+
+    #[derive(Clone, Copy)]
+    struct BreakUnit {
+        width: f64,
+        trailing_space: f64,
+    }
+
+    let mut parsed_lines: Vec<Vec<BreakUnit>> = Vec::with_capacity(hard_lines.len());
+    let mut nat_w = 0.0f64;
+    let mut max_unit_w = 0.0f64;
+
+    for line_runs in hard_lines {
+        let mut units: Vec<BreakUnit> = Vec::new();
+        let mut expect_new_unit = true;
+
+        for run in line_runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            // Only handle simple LTR Latin + standard punctuation so complex scripts
+            // (CJK, Arabic, Hebrew, Thai, Indic, combining marks, control chars) fall back to Typst.
+            for ch in run.text.chars() {
+                let ok = (ch >= ' ' && ch <= '\u{024F}' && ch != '\u{00AD}')
+                    || ('\u{2010}'..='\u{2027}').contains(&ch)
+                    || ('\u{2030}'..='\u{203A}').contains(&ch);
+                if !ok {
+                    return None;
+                }
+            }
+
+            let data = run.font.data();
+            let mut face = rustybuzz::Face::from_slice(data.as_slice(), run.font.index())?;
+            if !run.variations.is_empty() {
+                let axes: Vec<ttf_parser::Tag> = face.variation_axes().into_iter().map(|a| a.tag).collect();
+                let vars: Vec<rustybuzz::Variation> = run
+                    .variations
+                    .iter()
+                    .map(|(tag, value)| rustybuzz::Variation { tag: ttf_parser::Tag::from_bytes(tag), value: *value })
+                    .filter(|v| axes.contains(&v.tag))
+                    .collect();
+                if !vars.is_empty() {
+                    face.set_variations(&vars);
+                }
+            }
+            // Bail to Typst if the font is missing any glyph (would trigger font fallback).
+            for ch in run.text.chars() {
+                if !ch.is_whitespace() && face.glyph_index(ch).is_none() {
+                    return None;
+                }
+            }
+
+            let upem = face.units_per_em() as f64;
+            if upem <= 0.0 {
+                return None;
+            }
+            let scale = run.size_pt / upem;
+            let features: Vec<rustybuzz::Feature> = run
+                .features
+                .iter()
+                .filter_map(|f| {
+                    let f = if let Some(off) = f.strip_prefix('-') { format!("{off}=0") } else { f.clone() };
+                    f.parse().ok()
+                })
+                .collect();
+
+            // Replace non-breaking space U+00A0 with ASCII space for shaping (measuring space
+            // advance even in fonts lacking a U+00A0 cmap entry) while tracking nbsp positions.
+            let mut shape_text = String::with_capacity(run.text.len());
+            let mut nbsp_pos = run.nbsp_offsets.clone();
+            for (bidx, ch) in run.text.char_indices() {
+                if ch == '\u{00A0}' {
+                    nbsp_pos.push(shape_text.len());
+                    shape_text.push(' ');
+                } else {
+                    if !nbsp_pos.is_empty() && shape_text.len() != bidx {
+                        // Remap only needed if U+00A0 shifted byte offsets; bail to be safe.
+                        return None;
+                    }
+                    shape_text.push(ch);
+                }
+            }
+
+            let mut buf = rustybuzz::UnicodeBuffer::new();
+            buf.push_str(&shape_text);
+            buf.set_direction(rustybuzz::Direction::LeftToRight);
+            buf.guess_segment_properties();
+            let shaped = rustybuzz::shape(&face, &features, buf);
+            let infos = shaped.glyph_infos();
+            let positions = shaped.glyph_positions();
+
+            // Walk shaped clusters (group glyphs sharing the same cluster byte offset).
+            let mut gi = 0;
+            while gi < infos.len() {
+                let c_start = infos[gi].cluster as usize;
+                let mut gj = gi + 1;
+                while gj < infos.len() && infos[gj].cluster as usize == c_start {
+                    gj += 1;
+                }
+                let c_end = if gj < infos.len() { infos[gj].cluster as usize } else { shape_text.len() };
+                if c_end < c_start || c_end > shape_text.len() {
+                    return None;
+                }
+                let mut cw = 0.0f64;
+                for pos in &positions[gi..gj] {
+                    cw += pos.x_advance as f64 * scale + run.tracking_pt;
+                }
+                let slice = &shape_text[c_start..c_end];
+                if slice == " " && !nbsp_pos.contains(&c_start) {
+                    if let Some(last) = units.last_mut() {
+                        last.trailing_space += cw;
+                    }
+                    expect_new_unit = true;
+                } else if slice.contains(' ') && !nbsp_pos.contains(&c_start) {
+                    // Cluster spanning across a breakable space: bail to Typst.
+                    return None;
+                } else {
+                    if expect_new_unit || units.is_empty() {
+                        units.push(BreakUnit { width: cw, trailing_space: 0.0 });
+                        expect_new_unit = false;
+                    } else if let Some(last) = units.last_mut() {
+                        last.width += cw;
+                    }
+                    // Break opportunity right after `-`, `–`, `—`, `/` when mid-word and
+                    // not followed by whitespace or closing punctuation.
+                    if matches!(slice, "-" | "–" | "—" | "/")
+                        && units.last().is_some_and(|u| u.width > cw + 1e-6)
+                    {
+                        let next_ch = shape_text[c_end..].chars().next();
+                        let allow_after = next_ch.is_some_and(|nc| {
+                            !nc.is_whitespace()
+                                && !matches!(nc, ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '.' | ',' | ';' | ':' | '!' | '?' | '-' | '–' | '—')
+                        });
+                        if allow_after {
+                            expect_new_unit = true;
+                        }
+                    }
+                }
+                gi = gj;
+            }
+        }
+
+        // Compute natural unwrapped width of this hard-line (ignoring final trailing space).
+        let mut line_nat = 0.0f64;
+        for (i, u) in units.iter().enumerate() {
+            max_unit_w = max_unit_w.max(u.width);
+            line_nat += u.width;
+            if i + 1 < units.len() {
+                line_nat += u.trailing_space;
+            }
+        }
+        nat_w = nat_w.max(line_nat);
+        parsed_lines.push(units);
+    }
+
+    if nat_w <= 0.0 {
+        return Some(0.2f64.min(avail_w));
+    }
+    if nat_w + 0.5 <= avail_w {
+        return Some(avail_w.min(nat_w + 0.5));
+    }
+
+    let simulate = |cap: f64| -> (usize, f64) {
+        let mut total_lines = 0usize;
+        let mut widest = 0.0f64;
+        for units in &parsed_lines {
+            if units.is_empty() {
+                total_lines += 1;
+                continue;
+            }
+            let mut lines = 1usize;
+            let mut line_w = 0.0f64;
+            let mut pending_space = 0.0f64;
+            for u in units {
+                if line_w == 0.0 {
+                    line_w = u.width;
+                } else if line_w + pending_space + u.width <= cap + 1e-6 {
+                    line_w += pending_space + u.width;
+                } else {
+                    widest = widest.max(line_w);
+                    lines += 1;
+                    line_w = u.width;
+                }
+                pending_space = u.trailing_space;
+            }
+            widest = widest.max(line_w);
+            total_lines += lines;
+        }
+        (total_lines, widest)
+    };
+
+    let (full_lines, full_max_w) = simulate(avail_w);
+    if full_lines <= parsed_lines.len() {
+        return Some(avail_w.min(full_max_w + 0.75));
+    }
+
+    let mut hi = avail_w.min(full_max_w);
+    let mut lo = (avail_w * 0.35).max(max_unit_w).min(hi);
+    for _ in 0..14 {
+        if hi - lo <= 0.5 {
+            break;
+        }
+        let mid = (lo + hi) * 0.5;
+        let (n, used) = simulate(mid);
+        if n > full_lines {
+            lo = mid;
+        } else {
+            hi = used.min(mid).max(lo);
+        }
+    }
+    Some(avail_w.min(hi + 0.75))
 }
 
 /// A QR code as SVG, one unit per module, dark modules merged per row.

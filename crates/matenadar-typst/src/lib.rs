@@ -12,6 +12,7 @@ pub mod effects;
 pub mod generate;
 pub mod glyphs;
 pub mod inspect;
+pub mod lazy_images;
 pub mod resample;
 pub mod session;
 pub mod tone;
@@ -23,4 +24,5 @@ pub use session::{
     Change, Changes, EngineError, PageInfo, Paths, PdfAttachmentData, PdfOptions, Session,
     SourceExport, SourceNode, UsedFont, evict_cache, source_of,
 };
+pub use typst::foundations::Bytes;
 pub use world::{Files, Fonts};

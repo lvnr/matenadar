@@ -32,50 +32,94 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
     (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64).round().clamp(0.0, 255.0) as u8
 }
 
-/// The picture in `data` (PNG, JPEG, GIF or WebP) with the filter applied:
-/// its new bytes and their extension. Photographs stay JPEG; anything
-/// else becomes PNG (with its transparency kept).
-pub fn apply(data: &[u8], f: &Filter) -> Option<(Vec<u8>, &'static str)> {
-    let format = image::guess_format(data).ok()?;
-    let img = image::load_from_memory(data).ok()?;
-    let lut = curve(f);
-    let alpha = img.color().has_alpha();
-    let out: DynamicImage = match (f.gray, alpha) {
+/// Applies an optional filter and optional opacity scaling (`< 1.0`) to a
+/// decoded image in a single pass.
+pub fn apply_image(img: &DynamicImage, f: Option<&Filter>, opacity: f64) -> DynamicImage {
+    let fade = opacity < 1.0;
+    let has_filter = f.is_some_and(|flt| !flt.is_identity());
+    if !has_filter && !fade {
+        return img.clone();
+    }
+    let lut = f.map(curve);
+    let gray = f.is_some_and(|flt| flt.gray);
+    let alpha = img.color().has_alpha() || fade;
+    match (gray, alpha) {
         (true, false) => {
             let rgb = img.to_rgb8();
-            let mut gray = image::GrayImage::new(rgb.width(), rgb.height());
-            for (o, p) in gray.pixels_mut().zip(rgb.pixels()) {
-                o.0[0] = lut[luma(p.0[0], p.0[1], p.0[2]) as usize];
+            let lut = lut.expect("gray implies filter");
+            let mut out = image::GrayImage::new(rgb.width(), rgb.height());
+            for (o, p) in out.as_mut().iter_mut().zip(rgb.as_raw().chunks_exact(3)) {
+                *o = lut[luma(p[0], p[1], p[2]) as usize];
             }
-            DynamicImage::ImageLuma8(gray)
+            DynamicImage::ImageLuma8(out)
         }
         (true, true) => {
             let rgba = img.to_rgba8();
-            let mut gray = image::GrayAlphaImage::new(rgba.width(), rgba.height());
-            for (o, p) in gray.pixels_mut().zip(rgba.pixels()) {
-                o.0 = [lut[luma(p.0[0], p.0[1], p.0[2]) as usize], p.0[3]];
+            let lut = lut.expect("gray implies filter");
+            let mut out = image::GrayAlphaImage::new(rgba.width(), rgba.height());
+            for (o, p) in out.as_mut().chunks_exact_mut(2).zip(rgba.as_raw().chunks_exact(4)) {
+                o[0] = lut[luma(p[0], p[1], p[2]) as usize];
+                o[1] = if fade { (p[3] as f64 * opacity).round().clamp(0.0, 255.0) as u8 } else { p[3] };
             }
-            DynamicImage::ImageLumaA8(gray)
+            DynamicImage::ImageLumaA8(out)
         }
-        (false, _) => {
-            let mut rgba = img.to_rgba8();
-            for p in rgba.pixels_mut() {
-                for c in &mut p.0[..3] {
-                    *c = lut[*c as usize];
+        (false, false) => {
+            let mut rgb = img.to_rgb8();
+            if let Some(lut) = lut {
+                for b in rgb.as_mut() {
+                    *b = lut[*b as usize];
                 }
             }
-            if alpha { DynamicImage::ImageRgba8(rgba) } else { DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).to_rgb8()) }
+            DynamicImage::ImageRgb8(rgb)
         }
-    };
+        (false, true) => {
+            let mut rgba = img.to_rgba8();
+            for px in rgba.as_mut().chunks_exact_mut(4) {
+                if let Some(lut) = lut {
+                    px[0] = lut[px[0] as usize];
+                    px[1] = lut[px[1] as usize];
+                    px[2] = lut[px[2] as usize];
+                }
+                if fade {
+                    px[3] = (px[3] as f64 * opacity).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            DynamicImage::ImageRgba8(rgba)
+        }
+    }
+}
+
+/// Encodes `img` to fast PNG bytes (CompressionType::Fast + Sub filter: 3–5× faster than default).
+pub fn encode_fast_png(img: &DynamicImage) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let mut bytes = Vec::new();
+    let enc = PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::Sub);
+    img.write_with_encoder(enc).ok()?;
+    Some(bytes)
+}
+
+/// The picture in `data` (PNG, JPEG, GIF or WebP) with `filter` and optional
+/// `opacity < 1.0` applied in a single pass.
+pub fn apply_with_opacity(data: &[u8], f: Option<&Filter>, opacity: f64) -> Option<(Vec<u8>, &'static str)> {
+    let format = image::guess_format(data).ok()?;
+    let img = image::load_from_memory(data).ok()?;
+    let out = apply_image(&img, f, opacity);
+    let alpha = out.color().has_alpha();
     if format == image::ImageFormat::Jpeg && !alpha {
+        let mut bytes = Vec::new();
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92);
         out.write_with_encoder(enc).ok()?;
         Some((bytes, "jpg"))
     } else {
-        out.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).ok()?;
-        Some((bytes, "png"))
+        Some((encode_fast_png(&out)?, "png"))
     }
+}
+
+/// The picture in `data` (PNG, JPEG, GIF or WebP) with the filter applied:
+/// its new bytes and their extension. Photographs stay JPEG; anything
+/// else becomes PNG (with its transparency kept).
+pub fn apply(data: &[u8], f: &Filter) -> Option<(Vec<u8>, &'static str)> {
+    apply_with_opacity(data, Some(f), 1.0)
 }
 
 /// How much colour a picture holds.
@@ -106,25 +150,71 @@ pub fn colour(img: &DynamicImage) -> Colour {
         return Colour { share: 0.0, mean: 0.0 };
     }
     let (w, h) = img.dimensions();
-    let step = ((w as f64 * h as f64 / 250_000.0).sqrt().ceil() as u32).max(1);
+    let step = ((w as f64 * h as f64 / 250_000.0).sqrt().ceil() as usize).max(1);
+    let (w, h) = (w as usize, h as usize);
     let (mut n, mut coloured, mut sum) = (0u64, 0u64, 0u64);
-    let mut y = 0;
-    while y < h {
-        let mut x = 0;
-        while x < w {
-            let p = img.get_pixel(x, y).0;
-            if p[3] > 0 {
-                let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-                let chroma = hi - lo;
-                n += 1;
-                sum += chroma as u64;
-                if chroma > CLEAR {
-                    coloured += 1;
+    match img {
+        DynamicImage::ImageRgb8(buf) => {
+            let raw = buf.as_raw();
+            let mut y = 0;
+            while y < h {
+                let row = y * w * 3;
+                let mut x = 0;
+                while x < w {
+                    let o = row + x * 3;
+                    let (r, g, b) = (raw[o], raw[o + 1], raw[o + 2]);
+                    let chroma = r.max(g).max(b) - r.min(g).min(b);
+                    n += 1;
+                    sum += chroma as u64;
+                    if chroma > CLEAR {
+                        coloured += 1;
+                    }
+                    x += step;
                 }
+                y += step;
             }
-            x += step;
         }
-        y += step;
+        DynamicImage::ImageRgba8(buf) => {
+            let raw = buf.as_raw();
+            let mut y = 0;
+            while y < h {
+                let row = y * w * 4;
+                let mut x = 0;
+                while x < w {
+                    let o = row + x * 4;
+                    if raw[o + 3] > 0 {
+                        let (r, g, b) = (raw[o], raw[o + 1], raw[o + 2]);
+                        let chroma = r.max(g).max(b) - r.min(g).min(b);
+                        n += 1;
+                        sum += chroma as u64;
+                        if chroma > CLEAR {
+                            coloured += 1;
+                        }
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        _ => {
+            let mut y = 0u32;
+            while (y as usize) < h {
+                let mut x = 0u32;
+                while (x as usize) < w {
+                    let p = img.get_pixel(x, y).0;
+                    if p[3] > 0 {
+                        let chroma = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+                        n += 1;
+                        sum += chroma as u64;
+                        if chroma > CLEAR {
+                            coloured += 1;
+                        }
+                    }
+                    x += step as u32;
+                }
+                y += step as u32;
+            }
+        }
     }
     if n == 0 {
         return Colour { share: 0.0, mean: 0.0 };

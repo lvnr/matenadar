@@ -16,6 +16,8 @@ pub struct FlowCx {
     pub scaled: bool,
     /// Paragraphs as wide as their text, not the column (for fitting type to a width).
     pub hug: bool,
+    /// Known exact available width in points (for Rust-side balanced paragraphs).
+    pub width_pt: Option<f64>,
 }
 
 /// A height or width that may be fractional (`"1fr"`) or `"auto"`.
@@ -31,8 +33,12 @@ pub fn track(t: &matenadar_model::block::Track) -> String {
 
 impl Gen<'_> {
     pub fn flow(&mut self, blocks: &[Block], style: &str, scaled: bool) {
+        self.flow_with_width(blocks, style, scaled, None);
+    }
+
+    pub fn flow_with_width(&mut self, blocks: &[Block], style: &str, scaled: bool, width_pt: Option<f64>) {
         let hug = self.hug;
-        let cx = FlowCx { style: style.to_string(), scaled, hug };
+        let cx = FlowCx { style: style.to_string(), scaled, hug, width_pt };
         let mut prev_para = false;
         for (i, b) in blocks.iter().enumerate() {
             // Margin notes after a block sit level with it (and stack under
@@ -45,7 +51,7 @@ impl Gen<'_> {
                     .any(|m| m.at.as_deref() != Some("here"))
             {
                 self.anchors += 1;
-                Some(format!("mt-a-{}", self.anchors))
+                Some(format!("mt-a-{}-{}", self.chunk_tag, self.anchors))
             } else {
                 None
             };
@@ -246,7 +252,7 @@ impl Gen<'_> {
                     };
                     self.raw(&format!("#place(top + left, dy: -{top}, [#metadata(none) <{a}>])"));
                 }
-                let inner = FlowCx { style: x.style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| cx.style.clone()), scaled: cx.scaled, hug: cx.hug };
+                let inner = FlowCx { style: x.style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| cx.style.clone()), scaled: cx.scaled, hug: cx.hug, width_pt: None };
                 self.flow(&x.blocks, &inner.style.clone(), inner.scaled);
                 self.raw(&format!("{close}\n"));
             }
@@ -874,9 +880,6 @@ impl Gen<'_> {
             // At the paragraph's top edge, where CSS would put a note beside it.
             self.raw(&format!("#metadata(none) <{a}>\n"));
         }
-        let w = if cx.hug { ", w: auto" } else { "" };
-        self.raw(&format!("#mt-par({st}, first: {first}{k}{w})["));
-        self.label(id.as_deref());
         let content = content_of(&p.text, &p.content);
         let mut resolved = match &p.style {
             Some(n) => self.doc.design.style(n),
@@ -885,7 +888,15 @@ impl Gen<'_> {
         if let Some(over) = &p.set {
             resolved = resolved.with(over);
         }
-        self.nbsp_at = if resolved.wrap.as_deref() == Some("pretty") { last_space(&content).map(|n| n + base) } else { None };
+        let nbsp_rel = if resolved.wrap.as_deref() == Some("pretty") { last_space(&content) } else { None };
+        let bw_arg = self
+            .precomputed_balanced_width(&resolved, &content, nbsp_rel, cx)
+            .map(|bw| format!(", bw: {}pt", num(bw)))
+            .unwrap_or_default();
+        let w = if cx.hug { ", w: auto" } else { "" };
+        self.raw(&format!("#mt-par({st}, first: {first}{k}{w}{bw_arg})["));
+        self.label(id.as_deref());
+        self.nbsp_at = nbsp_rel.map(|n| n + base);
         // Typst hyphenates justified text unless told otherwise.
         self.hyphenating = resolved.text.hyphenate.unwrap_or(resolved.align == Some(Align::Justify));
         self.inlines_at(node.as_deref(), base, &content);
@@ -893,6 +904,236 @@ impl Gen<'_> {
         self.nbsp_at = None;
         self.raw("]\n");
         self.node(id.as_deref(), "p", start);
+    }
+
+    /// Computes a balanced paragraph's block width in Rust when the container width,
+    /// font, and inline runs are statically known, skipping Typst's `mt-balanced`
+    /// `layout()` + multi-pass `measure()` probes.
+    fn precomputed_balanced_width(
+        &mut self,
+        resolved: &matenadar_model::Style,
+        content: &[Inline],
+        nbsp_rel: Option<usize>,
+        cx: &FlowCx,
+    ) -> Option<f64> {
+        use matenadar_model::Length;
+        use matenadar_model::style::Case;
+
+        if resolved.balance != Some(true) || cx.scaled || cx.hug {
+            return None;
+        }
+        let outer_w = cx.width_pt?;
+        if matches!(resolved.align, Some(Align::Justify | Align::Outside | Align::Inside)) {
+            return None;
+        }
+        if resolved.text.hyphenate == Some(true)
+            || resolved.linebreaks.as_deref() == Some("optimized")
+            || resolved.drop_cap.is_some()
+            || resolved.text.stretch.is_some()
+            || resolved.text.word_spacing.is_some()
+            || matches!(resolved.text.case, Some(Case::SmallCaps | Case::AllSmallCaps))
+        {
+            return None;
+        }
+        let base_size = resolved.text.size.map_or(11.0, |l| super::font_size(l).resolve(11.0, 0.0));
+        if resolved.indent.is_some_and(|l| l.resolve(base_size, outer_w).abs() > 1e-6)
+            || resolved.hanging.is_some_and(|l| l.resolve(base_size, outer_w).abs() > 1e-6)
+        {
+            return None;
+        }
+        // Reject percentage paragraph insets (uncommon); handle fixed/em margins and insets.
+        let (il, ir) = match &resolved.inset {
+            None => (0.0, 0.0),
+            Some(ins) => {
+                let has_pct = match ins {
+                    matenadar_model::style::Insets::All(l) => matches!(l, Length::Pct(_)),
+                    matenadar_model::style::Insets::Sides(s) => {
+                        matches!(s.left, Some(Length::Pct(_)))
+                            || matches!(s.right, Some(Length::Pct(_)))
+                            || matches!(s.x, Some(Length::Pct(_)))
+                    }
+                };
+                if has_pct {
+                    return None;
+                }
+                let (_, ir, _, il) = super::typ::insets_pt(Some(ins), base_size);
+                (il, ir)
+            }
+        };
+        let ml = resolved.margin_left.map(|l| l.resolve(base_size, 0.0)).unwrap_or(0.0);
+        let mr = resolved.margin_right.map(|l| l.resolve(base_size, 0.0)).unwrap_or(0.0);
+        let avail_w = outer_w - il - ir - ml - mr;
+        if avail_w <= 1.0 {
+            return None;
+        }
+
+        // Fast check that all inlines are plain text, line breaks, or simple styled runs,
+        // and build a cache key ignoring non-layout properties (color/outline/fill).
+        let mut cache_parts: Vec<u128> = Vec::with_capacity(content.len() + 4);
+        cache_parts.push(avail_w.to_bits() as u128);
+        cache_parts.push(nbsp_rel.map(|n| n as u128 + 1).unwrap_or(0));
+
+        // Resolve font + text params for each run.
+        struct RunMeta {
+            font: typst::text::Font,
+            size_pt: f64,
+            tracking_pt: f64,
+            features: Vec<String>,
+            variations: Vec<([u8; 4], f32)>,
+            case: Option<Case>,
+        }
+        let resolve_run_meta = |t: &matenadar_model::style::TextStyle| -> Option<RunMeta> {
+            if t.stretch.is_some()
+                || t.word_spacing.is_some()
+                || matches!(t.case, Some(Case::SmallCaps | Case::AllSmallCaps))
+            {
+                return None;
+            }
+            let fams = {
+                let f = self.families(t);
+                if f.is_empty() { self.families(&self.doc.design.style("").text) } else { f }
+            };
+            let weight = t.weight.as_ref().map(crate::glyphs::weight_number).unwrap_or(400);
+            let italic = t.italic.unwrap_or(false);
+            let font = crate::glyphs::pick(self.fonts, &fams, weight, italic)?;
+            let size_pt = t.size.map_or(base_size, |l| super::font_size(l).resolve(base_size, 0.0));
+            let tracking_pt = t.tracking.map(|l| l.resolve(size_pt, 0.0)).unwrap_or(0.0);
+            let mut features = t.features.clone().unwrap_or_default();
+            if t.ligatures == Some(false) || (t.ligatures.is_none() && tracking_pt != 0.0) {
+                features.push("-liga".into());
+                features.push("-clig".into());
+            }
+            let variations: Vec<([u8; 4], f32)> = t
+                .variations
+                .as_ref()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, &v)| {
+                            let b: [u8; 4] = k.as_bytes().try_into().ok()?;
+                            Some((b, v as f32))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(RunMeta { font, size_pt, tracking_pt, features, variations, case: t.case })
+        };
+
+        let meta_hash = |m: &RunMeta| -> u128 {
+            let var_bits: Vec<([u8; 4], u32)> = m.variations.iter().map(|&(t, v)| (t, v.to_bits())).collect();
+            typst::utils::hash128(&(
+                m.font.info(),
+                m.size_pt.to_bits(),
+                m.tracking_pt.to_bits(),
+                &m.features,
+                var_bits,
+                m.case.map(|c| c as u8),
+            ))
+        };
+
+        let base_meta = resolve_run_meta(&resolved.text)?;
+        let base_meta_hash = meta_hash(&base_meta);
+        let mut owned_runs: Vec<(Option<RunMeta>, &str, usize)> = Vec::new();
+        let mut at = 0usize;
+        for item in content {
+            match item {
+                Inline::Plain(s) => {
+                    cache_parts.push(typst::utils::hash128(&("p", s, base_meta_hash)));
+                    owned_runs.push((None, s.as_str(), at));
+                    at += s.len();
+                }
+                Inline::Break(_) => {
+                    cache_parts.push(1);
+                    owned_runs.push((None, "\n", at));
+                }
+                Inline::Run(r) => {
+                    if r.sup || r.sub || r.nobreak || r.mark.is_some() {
+                        return None;
+                    }
+                    let mut rt = resolved.text.clone();
+                    if let Some(sp) = r.span.as_deref().and_then(|n| self.doc.design.spans.get(n)) {
+                        rt = rt.with(sp);
+                    }
+                    rt = rt.with(&r.set);
+                    if r.em {
+                        rt.italic = Some(!rt.italic.unwrap_or(false));
+                    }
+                    if r.strong {
+                        rt.weight = Some(serde_json::Value::String("bold".into()));
+                    }
+                    let meta = resolve_run_meta(&rt)?;
+                    cache_parts.push(typst::utils::hash128(&("r", &r.text, meta_hash(&meta))));
+                    owned_runs.push((Some(meta), r.text.as_str(), at));
+                    at += r.text.len();
+                }
+                _ => return None,
+            }
+        }
+
+        let cache_key = typst::utils::hash128(&cache_parts);
+        if let Some(&cached) = self.balance_cache.get(&cache_key) {
+            return cached;
+        }
+
+        // Build hard-lines split by `\n` and `Inline::Break`.
+        let mut hard_lines: Vec<Vec<crate::glyphs::BalanceRun<'_>>> = vec![Vec::new()];
+        for (meta_opt, raw_text, start_at) in &owned_runs {
+            if *raw_text == "\n" && meta_opt.is_none() {
+                hard_lines.push(Vec::new());
+                continue;
+            }
+            let meta = meta_opt.as_ref().unwrap_or(&base_meta);
+            let mut off = *start_at;
+            for (pi, part) in raw_text.split('\n').enumerate() {
+                if pi > 0 {
+                    hard_lines.push(Vec::new());
+                    off += 1;
+                }
+                if part.is_empty() {
+                    continue;
+                }
+                let mut nbsp_offsets = Vec::new();
+                if let Some(n) = nbsp_rel
+                    && n >= off
+                    && n < off + part.len()
+                    && part.as_bytes()[n - off] == b' '
+                {
+                    nbsp_offsets.push(n - off);
+                }
+                let text = match meta.case {
+                    Some(Case::Upper) => {
+                        let up = part.to_uppercase();
+                        if !nbsp_offsets.is_empty() && up.len() != part.len() {
+                            self.balance_cache.insert(cache_key, None);
+                            return None;
+                        }
+                        up
+                    }
+                    Some(Case::Lower) => {
+                        let lo = part.to_lowercase();
+                        if !nbsp_offsets.is_empty() && lo.len() != part.len() {
+                            self.balance_cache.insert(cache_key, None);
+                            return None;
+                        }
+                        lo
+                    }
+                    _ => part.to_string(),
+                };
+                hard_lines.last_mut().unwrap().push(crate::glyphs::BalanceRun {
+                    text,
+                    font: &meta.font,
+                    size_pt: meta.size_pt,
+                    tracking_pt: meta.tracking_pt,
+                    features: meta.features.clone(),
+                    variations: meta.variations.clone(),
+                    nbsp_offsets,
+                });
+                off += part.len();
+            }
+        }
+
+        let result = crate::glyphs::balanced_width(&hard_lines, avail_w);
+        self.balance_cache.insert(cache_key, result);
+        result
     }
 
     fn table(&mut self, t: &matenadar_model::block::Table, cx: &FlowCx, anchor: Option<&str>) {

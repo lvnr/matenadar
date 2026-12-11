@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use matenadar_model::{Document, Op};
 use matenadar_typst::{
-    CheckOptions, Editor, Files, Fonts, Paths, PdfAttachmentData, PdfOptions, Session, check,
+    Bytes, CheckOptions, Editor, Files, Fonts, Paths, PdfAttachmentData, PdfOptions, Session, check,
     inspect,
 };
 use rayon::prelude::*;
@@ -31,10 +31,12 @@ enum Active {
 
 struct State {
     /// Raw font buffers loaded via `add_font`, deduplicated by key (path or content hash).
-    font_buffers: Vec<Vec<u8>>,
+    font_buffers: Vec<Bytes>,
     font_seen: HashMap<String, usize>,
     /// Cached compiled font sets keyed by `embedded_fonts`.
     built_fonts: HashMap<bool, Arc<Fonts>>,
+    /// Cached default system font set so `open()` never rescans OS fonts repeatedly.
+    system_fonts: Option<Arc<Fonts>>,
     /// Files supplied via `add_file` / `add_file_path` / `add_files`.
     files: Files,
     /// Currently active document editor.
@@ -55,6 +57,7 @@ impl State {
             font_buffers: Vec::new(),
             font_seen: HashMap::new(),
             built_fonts: HashMap::new(),
+            system_fonts: None,
             files: Files::memory(),
             active: Active::None,
             cache: HashMap::new(),
@@ -67,20 +70,27 @@ impl State {
         if let Some(f) = self.built_fonts.get(&embedded) {
             return f.clone();
         }
-        let built = Arc::new(Fonts::from_raw(self.font_buffers.iter().cloned(), embedded));
+        let built = Arc::new(Fonts::from_data_with_embedded(self.font_buffers.iter().cloned(), embedded));
         self.built_fonts.insert(embedded, built.clone());
         built
+    }
+
+    fn get_system_fonts(&mut self) -> Arc<Fonts> {
+        self.system_fonts
+            .get_or_insert_with(|| Arc::new(Fonts::new(&[], true)))
+            .clone()
     }
 
     fn add_font_bytes(&mut self, key: String, data: Vec<u8>) -> Result<(usize, bool)> {
         if let Some(&faces) = self.font_seen.get(&key) {
             return Ok((faces, true));
         }
-        let faces = Fonts::count_faces(data.clone());
+        let bytes = Bytes::new(data);
+        let faces = Fonts::count_faces_bytes(&bytes);
         if faces == 0 {
             return Err(anyhow!("not a font file"));
         }
-        self.font_buffers.push(data);
+        self.font_buffers.push(bytes);
         self.font_seen.insert(key, faces);
         self.built_fonts.clear();
         Ok((faces, false))
@@ -254,6 +264,18 @@ fn handle(state: &mut State, method: &str, p: &Value) -> Result<Value> {
             }
             return Ok(json!({"added": count}));
         }
+        "add_file_meta" => {
+            let vpath = str_of("path").ok_or_else(|| anyhow!("add_file_meta needs path"))?;
+            if vpath.split('/').any(|c| c == "..") {
+                return Err(anyhow!("file paths may not leave the asset root: {vpath}"));
+            }
+            let width = num_of("width")? as u32;
+            let height = num_of("height")? as u32;
+            let dpi = p.get("dpi").and_then(Value::as_f64);
+            let hash = p.get("hash").and_then(Value::as_str);
+            state.files.give_meta_hashed(vpath, width, height, dpi, hash);
+            return Ok(json!(true));
+        }
         "assets" => {
             let raw = match (p.get("doc"), str_of("path")) {
                 (Some(d), _) => d.clone(),
@@ -298,6 +320,8 @@ fn handle(state: &mut State, method: &str, p: &Value) -> Result<Value> {
             if !problems.is_empty() {
                 return Err(anyhow!("the document has problems: {}", serde_json::to_string(&problems)?));
             }
+            let defer_check = p.get("check").and_then(Value::as_bool) == Some(false)
+                || p.get("defer_check").and_then(Value::as_bool) == Some(true);
             let opts = check_options(p.get("check").unwrap_or(&Value::Null))?;
             let font_dirs: Vec<PathBuf> = p
                 .get("fonts")
@@ -322,6 +346,8 @@ fn handle(state: &mut State, method: &str, p: &Value) -> Result<Value> {
                 };
                 let fonts = if !system_fonts && paths.font_dirs.is_empty() && doc.fonts.is_empty() {
                     state.get_or_build_fonts(embedded)
+                } else if system_fonts && paths.font_dirs.is_empty() && doc.fonts.is_empty() {
+                    state.get_system_fonts()
                 } else {
                     Arc::new(paths.fonts_for(&doc))
                 };
@@ -335,13 +361,14 @@ fn handle(state: &mut State, method: &str, p: &Value) -> Result<Value> {
 
             let s = Session::with_files(doc, paths, fonts, files).map_err(|e| anyhow!("{e}"))?;
             let layout_ms = s.compile_time().as_secs_f64() * 1000.0;
-            let editor = Editor::new(s, opts);
+            let editor = if defer_check { Editor::new_deferred(s, opts) } else { Editor::new(s, opts) };
+            let diagnostics = if defer_check { Vec::new() } else { editor.diagnostics() };
             let out = json!({
                 "pages": editor.session().page_count(),
                 "layout_ms": layout_ms,
                 "problems": editor.session().problems(),
                 "warnings": editor.session().warnings(),
-                "diagnostics": editor.diagnostics(),
+                "diagnostics": diagnostics,
                 "cache_hit": false,
             });
             if let Some(cache_key) = str_of("cache_key") {

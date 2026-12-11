@@ -68,9 +68,31 @@ export function createMatenadar(io, defaultWasmUrl) {
       this.#done(this.#x.mt_file(...this.#put(encoder.encode(path)), ...this.#put(bytes(data))), "json");
     }
 
-    /** Lays a document out. `check`: `{safe: "0.25in", gutter: "0.5in", min_ppi: 300}`. */
-    open(doc, check) {
-      return this.#call("open", check ? { doc, check } : { doc });
+    /** Registers image dimensions for `path` without requiring its bytes yet. */
+    addFileMeta(path, width, height, { dpi, hash } = {}) {
+      this.#call("add_file_meta", { path, width, height, ...(dpi !== undefined ? { dpi } : {}), ...(hash !== undefined ? { hash } : {}) });
+    }
+
+    /** Registers image dimensions for many assets in a single call. */
+    addFilesMeta(entries) {
+      return this.#call("add_files_meta", { entries });
+    }
+
+    /** Clears all files registered via `addFile` / `addFileMeta` (useful when switching documents). */
+    clearFiles() {
+      this.#call("clear_files", {});
+    }
+
+    /** Lays a document out. `check`: `{safe: "0.25in", gutter: "0.5in", min_ppi: 300}`, or `false` to defer checks until `diagnostics()`. */
+    open(doc, check, options) {
+      const params = { doc };
+      if (check === false || options?.deferCheck) {
+        params.defer_check = true;
+      }
+      if (check && typeof check === "object") {
+        params.check = check;
+      }
+      return this.#call("open", params);
     }
 
     /**
@@ -96,10 +118,21 @@ export function createMatenadar(io, defaultWasmUrl) {
       if (!io.isUrl(root)) for (const dir of dirs) await this.addFonts(await io.under(root, dir));
       await this.addFonts(...fonts);
       const missing = [];
-      for (const path of files) {
-        const data = await io.read(await io.under(root, path)).catch(() => null);
-        if (data) this.addFile(path, data);
-        else missing.push(path);
+      const limit = 12;
+      let cursor = 0;
+      const results = new Array(files.length);
+      const workers = Array.from({ length: Math.min(limit, files.length) }, async () => {
+        while (cursor < files.length) {
+          const i = cursor++;
+          const path = files[i];
+          const data = await io.read(await io.under(root, path)).catch(() => null);
+          results[i] = { path, data };
+        }
+      });
+      await Promise.all(workers);
+      for (const item of results) {
+        if (item.data) this.addFile(item.path, item.data);
+        else missing.push(item.path);
       }
       return { ...this.open(doc, check), missing };
     }
@@ -133,6 +166,16 @@ export function createMatenadar(io, defaultWasmUrl) {
     /** A page as PNG bytes; `scale` is pixels per point (or give `dpi`). */
     png(page, { scale, dpi, bleed = false } = {}) {
       return this.#call("png", { page, scale, dpi, bleed }, "bytes");
+    }
+
+    /** A page rendered over white paper as JPEG bytes. */
+    jpeg(page, { scale, dpi, bleed = false, quality = 82, supersample = true } = {}) {
+      return this.#call("jpeg", { page, scale, dpi, bleed, quality, supersample }, "bytes");
+    }
+
+    /** 1-based numbers of effectively blank pages (`ink_fraction < threshold` at `dpi`). */
+    blankPages({ dpi = 24, threshold = 0.0004 } = {}) {
+      return this.#call("blank_pages", { dpi, threshold });
     }
 
     /** A page as pixels for a canvas: `{width, height, data}` (straight RGBA). */
@@ -400,6 +443,7 @@ export function createMatenadar(io, defaultWasmUrl) {
     #done(status, kind) {
       const ptr = this.#x.mt_result_ptr() >>> 0;
       const out = new Uint8Array(this.#x.memory.buffer, ptr, this.#x.mt_result_len() >>> 0).slice();
+      if (typeof this.#x.mt_clear_result === "function") this.#x.mt_clear_result();
       if (status !== 0) throw new Error(decoder.decode(out));
       if (kind === "bytes") return out;
       const text = decoder.decode(out);

@@ -238,11 +238,34 @@ export interface EpubOptions {
 type BreakTo = "page" | "recto" | "verso" | null;
 
 /** The engine's methods; client.js gives each as a promise. */
+export interface JpegRenderOptions extends RenderOptions {
+  /** JPEG quality (1-100, default 82). */
+  quality?: number;
+  /** 2x supersample below 200 dpi (default true). */
+  supersample?: boolean;
+}
+
+export interface FileMetaEntry {
+  path: string;
+  width: number;
+  height: number;
+  dpi?: number;
+  hash?: string;
+}
+
+export interface OpenOptions {
+  /** Defer preflight diagnostics until `diagnostics()` is called. */
+  deferCheck?: boolean;
+}
+
 export interface MatenadarApi {
   assets(doc: MatenadarDocument): { fonts: string[]; files: string[] };
   addFont(data: Bytes): number;
   addFile(path: string, data: Bytes): void;
-  open(doc: MatenadarDocument, check?: CheckOptions): Opened;
+  addFileMeta(path: string, width: number, height: number, options?: { dpi?: number; hash?: string }): void;
+  addFilesMeta(entries: FileMetaEntry[]): { added: number };
+  clearFiles(): void;
+  open(doc: MatenadarDocument, check?: CheckOptions | false, options?: OpenOptions): Opened;
   fonts(): string[];
   close(): void;
 
@@ -251,6 +274,8 @@ export interface MatenadarApi {
   notes(page: number): string | null;
   svg(page: number, options?: { bleed?: boolean }): string;
   png(page: number, options?: RenderOptions): Uint8Array;
+  jpeg(page: number, options?: JpegRenderOptions): Uint8Array;
+  blankPages(options?: { dpi?: number; threshold?: number }): number[];
   rgba(page: number, options?: RenderOptions): Pixels;
   pdf(options?: PdfOptions): Uint8Array;
   fingerprint(): string[];
@@ -302,7 +327,10 @@ export declare class Matenadar implements MatenadarApi {
   assets(doc: MatenadarDocument): { fonts: string[]; files: string[] };
   addFont(data: Bytes): number;
   addFile(path: string, data: Bytes): void;
-  open(doc: MatenadarDocument, check?: CheckOptions): Opened;
+  addFileMeta(path: string, width: number, height: number, options?: { dpi?: number; hash?: string }): void;
+  addFilesMeta(entries: FileMetaEntry[]): { added: number };
+  clearFiles(): void;
+  open(doc: MatenadarDocument, check?: CheckOptions | false, options?: OpenOptions): Opened;
   fonts(): string[];
   close(): void;
   pages(): PageInfo[];
@@ -310,6 +338,8 @@ export declare class Matenadar implements MatenadarApi {
   notes(page: number): string | null;
   svg(page: number, options?: { bleed?: boolean }): string;
   png(page: number, options?: RenderOptions): Uint8Array;
+  jpeg(page: number, options?: JpegRenderOptions): Uint8Array;
+  blankPages(options?: { dpi?: number; threshold?: number }): number[];
   rgba(page: number, options?: RenderOptions): Pixels;
   pdf(options?: PdfOptions): Uint8Array;
   fingerprint(): string[];

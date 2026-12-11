@@ -27,7 +27,6 @@ typst-layout.workspace = true
 typst-pdf.workspace = true
 typst-svg.workspace = true
 typst-render.workspace = true
-typst-ide.workspace = true
 typst-kit.workspace = true
 comemo.workspace = true
 rustybuzz.workspace = true

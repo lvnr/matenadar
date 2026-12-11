@@ -1203,7 +1203,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "matenadar"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "matenadar-epub",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-epub"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-model"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-typst"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "comemo",
  "image",
@@ -1258,7 +1258,6 @@ dependencies = [
  "tiny-skia",
  "ttf-parser",
  "typst",
- "typst-ide",
  "typst-kit",
  "typst-layout",
  "typst-pdf",
@@ -1268,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "matenadar-wasm"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "matenadar-epub",
  "matenadar-model",
@@ -2407,25 +2406,6 @@ dependencies = [
  "typst-timing",
  "typst-utils",
  "unicode-math-class",
-]
-
-[[package]]
-name = "typst-ide"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ffbba2bc8bb6b08410e4ee6f8ca04f12e79c9f42d37d03b0776870a8920c08b"
-dependencies = [
- "comemo",
- "ecow",
- "indexmap",
- "rustc-hash",
- "serde",
- "typst",
- "typst-eval",
- "typst-html",
- "typst-layout",
- "typst-utils",
- "unscanny",
 ]
 
 [[package]]

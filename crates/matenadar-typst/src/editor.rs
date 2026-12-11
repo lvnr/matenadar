@@ -134,12 +134,14 @@ pub struct Nudged {
 
 pub struct Editor {
     session: Session,
-    base: Value,
+    /// Snapshot of the document before the first edit (populated lazily so read-only opens pay zero JSON cost).
+    base: Option<Value>,
     undo: Vec<Step>,
     redo: Vec<Step>,
     opts: CheckOptions,
     issues: BTreeMap<usize, Vec<Issue>>,
     doc_issues: Vec<Issue>,
+    checked: bool,
 }
 
 fn engine(msg: impl Into<String>) -> EngineError {
@@ -148,11 +150,34 @@ fn engine(msg: impl Into<String>) -> EngineError {
 
 impl Editor {
     pub fn new(session: Session, opts: CheckOptions) -> Self {
-        let base = serde_json::to_value(session.document()).unwrap_or_default();
-        let mut e = Self { session, base, undo: Vec::new(), redo: Vec::new(), opts, issues: BTreeMap::new(), doc_issues: Vec::new() };
+        let mut e = Self {
+            session,
+            base: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            opts,
+            issues: BTreeMap::new(),
+            doc_issues: Vec::new(),
+            checked: true,
+        };
         let all: BTreeSet<usize> = (1..=e.session.page_count()).collect();
         e.recheck(&all);
         e
+    }
+
+    /// Creates an editor without running preflight checks upfront; diagnostics are
+    /// computed lazily on first call to `diagnostics()` (or incrementally after edits).
+    pub fn new_deferred(session: Session, opts: CheckOptions) -> Self {
+        Self {
+            session,
+            base: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            opts,
+            issues: BTreeMap::new(),
+            doc_issues: Vec::new(),
+            checked: false,
+        }
     }
 
     pub fn session(&self) -> &Session {
@@ -173,9 +198,22 @@ impl Editor {
 
     /// Every issue, the document's first, then page by page.
     pub fn diagnostics(&self) -> Vec<Issue> {
+        if !self.checked {
+            return crate::check::check(&self.session, &self.opts);
+        }
         let mut out = self.doc_issues.clone();
         out.extend(self.issues.values().flatten().cloned());
         out
+    }
+
+    /// Ensures the full preflight check has run (caching results for subsequent calls).
+    pub fn ensure_checked(&mut self) -> Vec<Issue> {
+        if !self.checked {
+            let all: BTreeSet<usize> = (1..=self.session.page_count()).collect();
+            self.recheck(&all);
+            self.checked = true;
+        }
+        self.diagnostics()
     }
 
     /// Applies operations as one step.
@@ -193,6 +231,9 @@ impl Editor {
     fn edit_part(&mut self, ops: Vec<Op>, part: Option<Part>) -> Result<Edited, EngineError> {
         if ops.is_empty() {
             return Err(engine("no operations"));
+        }
+        if self.base.is_none() {
+            self.base = Some(serde_json::to_value(self.session.document()).unwrap_or_default());
         }
         let parts = ops.iter().map(|op| part.unwrap_or_else(|| self.part_of(op))).collect();
         let changes = self.session.apply_all(&ops)?;
@@ -233,16 +274,22 @@ impl Editor {
     /// Makes the document as it stands the base of the patch, and forgets
     /// the steps (after the patch has been saved).
     pub fn rebase(&mut self) {
-        self.base = serde_json::to_value(self.session.document()).unwrap_or_default();
+        self.base = None;
         self.undo.clear();
         self.redo.clear();
     }
 
     fn after(&mut self, changed: Vec<usize>, compile: std::time::Duration) -> Edited {
         let count = self.session.page_count();
-        let around: BTreeSet<usize> = changed.iter().flat_map(|&p| [p.saturating_sub(1), p, p + 1]).filter(|&p| p >= 1 && p <= count).collect();
-        self.issues.retain(|&p, _| p <= count);
-        self.recheck(&around);
+        if !self.checked {
+            let all: BTreeSet<usize> = (1..=count).collect();
+            self.recheck(&all);
+            self.checked = true;
+        } else {
+            let around: BTreeSet<usize> = changed.iter().flat_map(|&p| [p.saturating_sub(1), p, p + 1]).filter(|&p| p >= 1 && p <= count).collect();
+            self.issues.retain(|&p, _| p <= count);
+            self.recheck(&around);
+        }
         Edited {
             changed_pages: changed,
             page_count: count,
@@ -574,6 +621,9 @@ impl Editor {
         let mut first_inverse: Option<Vec<Op>> = None;
         let mut changed: BTreeSet<usize> = BTreeSet::new();
         let mut found: Option<(f64, Op, std::time::Duration)> = None;
+        if self.base.is_none() {
+            self.base = Some(serde_json::to_value(self.session.document()).unwrap_or_default());
+        }
         for k in 1..=NUDGE_STEPS {
             let t = start + dir * NUDGE_STEP * k as f64;
             let value = format!("{}em", matenadar_model::units::num((t * 10000.0).round() / 10000.0));
@@ -707,20 +757,23 @@ impl Editor {
 
     /// Whether a setting leaves its field as the base had it.
     fn as_base(&self, op: &Op) -> bool {
+        let Some(base_doc) = &self.base else {
+            return false;
+        };
         let (target, path, value) = match op {
             Op::Set { node, path, value } => (node, path, Some(value)),
             Op::Unset { node, path } => (node, path, None),
             _ => return false,
         };
         let base_ptr = match (&target.id, &target.at) {
-            (Some(id), _) => match matenadar_model::ops::find_id(&self.base, id) {
+            (Some(id), _) => match matenadar_model::ops::find_id(base_doc, id) {
                 Some(p) => p,
                 None => return false,
             },
             (None, Some(at)) => at.clone(),
             _ => return false,
         };
-        match (self.base.pointer(&format!("{base_ptr}{path}")), value) {
+        match (base_doc.pointer(&format!("{base_ptr}{path}")), value) {
             (None, None) => true,
             (Some(a), Some(b)) => same(a, b),
             _ => false,

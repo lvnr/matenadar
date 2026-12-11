@@ -10,8 +10,8 @@
 //   const svg = await mt.svg(1);
 
 const METHODS = [
-  "assets", "addFont", "addFile", "open", "fonts", "close",
-  "pages", "spreads", "notes", "svg", "png", "rgba", "pdf", "fingerprint", "fontsUsed",
+  "assets", "addFont", "addFile", "addFileMeta", "addFilesMeta", "clearFiles", "open", "fonts", "close",
+  "pages", "spreads", "notes", "svg", "png", "jpeg", "blankPages", "rgba", "pdf", "fingerprint", "fontsUsed",
   "hit", "rects", "node", "lines", "locate", "position", "layout", "document",
   "caret", "offsetAt", "selectionRects", "textLines", "source",
   "apply", "setWords", "insertText", "deleteText", "insertBlock", "removeBlock",
@@ -61,10 +61,18 @@ export class MatenadarClient {
     };
   }
 
-  /** Calls a method by name. Byte arguments (fonts, pictures) are transferred, not copied. */
+  /** Calls a method by name. Byte arguments (fonts, pictures) are transferred when safe, not copied. */
   call(method, args = []) {
     const id = this.#next++;
-    const transfer = args.filter((a) => a instanceof ArrayBuffer || ArrayBuffer.isView(a)).map((a) => (a instanceof ArrayBuffer ? a : a.buffer));
+    const transferSet = new Set();
+    for (const a of args) {
+      if (a instanceof ArrayBuffer) {
+        transferSet.add(a);
+      } else if (ArrayBuffer.isView(a) && a.byteOffset === 0 && a.byteLength === a.buffer.byteLength) {
+        transferSet.add(a.buffer);
+      }
+    }
+    const transfer = [...transferSet];
     return new Promise((resolve, reject) => {
       this.#waiting.set(id, { resolve, reject });
       this.#worker.postMessage({ id, method, args }, transfer);

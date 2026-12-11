@@ -166,8 +166,9 @@
 #let mt-span(st, body) = mt-wrap(st, text(..st.text, body))
 
 // A paragraph in a style (see the compiler's style dictionaries). `k`
-// scales the type, for frames that shrink to fit.
-#let mt-par(st, k: 1, first: false, w: 100%, body) = {
+// scales the type, for frames that shrink to fit. `bw` is an optional
+// pre-balanced block width computed in Rust (skipping `mt-balanced` probes).
+#let mt-par(st, k: 1, first: false, w: 100%, bw: none, body) = {
   let tx = st.at("text", default: (:))
   if k != 1 {
     if "size" in tx { tx.insert("size", tx.size * k) }
@@ -184,6 +185,8 @@
       let r = (al == "outside") == calc.odd(here().page())
       align(if r { right } else { left }, body)
     }
+  } else if bw != none {
+    align(a, block(width: bw, body))
   } else if st.at("balance", default: false) {
     mt-balanced(a, body)
   } else if al == "left" or al == "justify" {
@@ -338,11 +341,21 @@
   make(k)
 }
 
-// Content set at scale k until it fits `h`, down to `kmin`.
+// Content set at scale k until it fits `h`, down to `kmin` (binary search: ≤7 probes vs 48 linear).
 #let mt-shrink(w, h, kmin, make) = context {
-  let k = 1.0
-  while k > kmin and measure(block(width: w, make(k))).height > h { k = k - 0.02 }
-  make(k)
+  if measure(block(width: w, make(1.0))).height <= h {
+    make(1.0)
+  } else if measure(block(width: w, make(kmin))).height > h {
+    make(kmin)
+  } else {
+    let lo = kmin
+    let hi = 1.0
+    for _ in range(7) {
+      let mid = (lo + hi) / 2.0
+      if measure(block(width: w, make(mid))).height <= h { lo = mid } else { hi = mid }
+    }
+    make(lo)
+  }
 }
 
 // Overflow of a frame of fixed height, recorded for checks.

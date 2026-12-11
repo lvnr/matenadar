@@ -89,7 +89,11 @@ impl Gen<'_> {
                     }
                 }
                 Inline::Image(img) => {
-                    let path = if img.image.is_empty() { None } else { self.asset(&img.image) };
+                    let path = if img.image.is_empty() {
+                        None
+                    } else {
+                        self.asset(&img.image).map(|p| self.picture_with_opacity(&p, None, 1.0))
+                    };
                     let mut args = Vec::new();
                     if let Some(h) = &img.h {
                         args.push(format!("height: {}", h.typst()));

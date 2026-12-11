@@ -87,6 +87,15 @@ pub extern "C" fn mt_result_len() -> usize {
     ENGINE.with_borrow(|e| e.result.len())
 }
 
+/// Releases the last result buffer back to the allocator so large PDFs/EPUBs/renders
+/// are not kept pinned on the WebAssembly heap after the host copies them out.
+#[unsafe(no_mangle)]
+pub extern "C" fn mt_clear_result() {
+    ENGINE.with_borrow_mut(|e| {
+        e.result = Vec::new();
+    });
+}
+
 /// Takes back a buffer from `mt_alloc`.
 ///
 /// # Safety
@@ -121,11 +130,12 @@ fn run(f: impl FnOnce(&mut Engine) -> Result<Out>) -> u32 {
 pub unsafe extern "C" fn mt_font(ptr: *mut u8, len: usize) -> u32 {
     let data = unsafe { take(ptr, len) };
     run(|e| {
-        let faces = typst::text::Font::iter(Bytes::new(data.clone())).count();
+        let bytes = Bytes::new(data);
+        let faces = typst::text::Font::iter(bytes.clone()).count();
         if faces == 0 {
             return Err("not a font file".into());
         }
-        e.fonts.push(Bytes::new(data));
+        e.fonts.push(bytes);
         e.built = None;
         Ok(Out::Json(json!({"faces": faces})))
     })
@@ -170,6 +180,47 @@ impl Engine {
         let id_of = || str_of("id").ok_or_else(|| format!("{method} needs id"));
         let bleed = p.get("bleed").and_then(Value::as_bool).unwrap_or(false);
         match method {
+            "clear_files" => {
+                self.files.clear();
+                return Ok(Out::Json(json!(true)));
+            }
+            "add_file_meta" => {
+                let path = str_of("path").ok_or("add_file_meta needs path")?;
+                if path.split('/').any(|c| c == "..") {
+                    return Err(format!("file paths may not leave the asset root: {path}"));
+                }
+                let width = num_of("width")? as u32;
+                let height = num_of("height")? as u32;
+                let dpi = p.get("dpi").and_then(Value::as_f64);
+                let hash = p
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .map(|s| typst::utils::hash128(s.as_bytes()))
+                    .unwrap_or_else(|| typst::utils::hash128(&(path, width, height)));
+                self.files.give_meta(path, width, height, dpi, hash);
+                return Ok(Out::Json(json!(true)));
+            }
+            "add_files_meta" => {
+                let entries = p.get("entries").and_then(Value::as_array).ok_or("add_files_meta needs entries")?;
+                let mut added = 0usize;
+                for entry in entries {
+                    let Some(path) = entry.get("path").and_then(Value::as_str) else { continue };
+                    if path.split('/').any(|c| c == "..") {
+                        return Err(format!("file paths may not leave the asset root: {path}"));
+                    }
+                    let Some(width) = entry.get("width").and_then(Value::as_f64).map(|v| v as u32) else { continue };
+                    let Some(height) = entry.get("height").and_then(Value::as_f64).map(|v| v as u32) else { continue };
+                    let dpi = entry.get("dpi").and_then(Value::as_f64);
+                    let hash = entry
+                        .get("hash")
+                        .and_then(Value::as_str)
+                        .map(|s| typst::utils::hash128(s.as_bytes()))
+                        .unwrap_or_else(|| typst::utils::hash128(&(path, width, height)));
+                    self.files.give_meta(path, width, height, dpi, hash);
+                    added += 1;
+                }
+                return Ok(Out::Json(json!({"added": added})));
+            }
             "assets" => {
                 let raw = p.get("doc").ok_or("assets needs doc")?;
                 let doc = Document::from_value(raw.clone())?;
@@ -182,17 +233,20 @@ impl Engine {
                 if !problems.is_empty() {
                     return Err(format!("the document has problems: {}", json!(problems)));
                 }
+                let defer_check = p.get("check").and_then(Value::as_bool) == Some(false)
+                    || p.get("defer_check").and_then(Value::as_bool) == Some(true);
                 let opts = check_options(p.get("check").unwrap_or(&Value::Null))?;
                 // Drop any prior document and its memoized layouts before allocating
                 // the new one so reopening or switching books never doubles peak WASM RAM.
                 self.editor = None;
-                self.result.clear();
+                self.result = Vec::new();
                 matenadar_typst::evict_cache();
                 let fonts = self.built.get_or_insert_with(|| Arc::new(Fonts::from_data(self.fonts.iter().cloned()))).clone();
                 let paths = Paths { root: PathBuf::new(), font_dirs: vec![], system_fonts: false };
                 let s = Session::with_files(doc, paths, fonts, self.files.clone()).map_err(|e| e.to_string())?;
-                let editor = Editor::new(s, opts);
-                let out = json!({"pages": editor.session().page_count(), "problems": editor.session().problems(), "warnings": editor.session().warnings(), "diagnostics": editor.diagnostics()});
+                let editor = if defer_check { Editor::new_deferred(s, opts) } else { Editor::new(s, opts) };
+                let diagnostics = if defer_check { Vec::new() } else { editor.diagnostics() };
+                let out = json!({"pages": editor.session().page_count(), "problems": editor.session().problems(), "warnings": editor.session().warnings(), "diagnostics": diagnostics});
                 self.editor = Some(editor);
                 return Ok(Out::Json(out));
             }
@@ -202,7 +256,7 @@ impl Engine {
             }
             "close" => {
                 self.editor = None;
-                self.result.clear();
+                self.result = Vec::new();
                 matenadar_typst::evict_cache();
                 return Ok(Out::Json(json!(true)));
             }
@@ -321,7 +375,7 @@ impl Engine {
             "source" => Out::Json(json!(e.session().source_export())),
             "undo" => edited(e.undo())?,
             "redo" => edited(e.redo())?,
-            "diagnostics" => Out::Json(json!(e.diagnostics())),
+            "diagnostics" => Out::Json(json!(e.ensure_checked())),
             "check" => Out::Json(json!(check(e.session(), &check_options(p)?))),
             "epub" => {
                 let fonts = self.built.clone().ok_or("open a document first")?;

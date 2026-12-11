@@ -11,6 +11,18 @@ use super::typ::{anchor, insets, insets_pt, radius, str_lit, stroke_outset, when
 use crate::effects::Effect;
 use crate::glyphs::{LetterSpec, letter, pick, qr_runs, svg_group, tint_svg, weight_number};
 
+type FadedEntry = ((String, u64, u128), Vec<u8>, &'static str);
+static FADED_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<FadedEntry>>> = std::sync::OnceLock::new();
+
+pub(crate) fn clear_faded_cache() {
+    if let Some(c) = FADED_CACHE.get()
+        && let Ok(mut guard) = c.lock()
+    {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 impl Gen<'_> {
     pub fn element(&mut self, e: &Element, scaled: bool) {
         let start = self.out.len();
@@ -57,16 +69,11 @@ impl Gen<'_> {
                 args.push(format!("fit: {}", str_lit(i.fit.as_deref().unwrap_or("cover"))));
                 let asset = self.asset(&i.src);
                 let op = place.opacity.unwrap_or(1.0) * self.opacity;
-                // Filtered or faded, the picture is drawn from a changed copy.
-                let filter = asset.as_ref().and_then(|p| self.filter_for(i.filter.as_ref(), p));
-                let shown = match (&asset, &filter) {
-                    (Some(p), Some(f)) => self.toned(p, f, op).or_else(|| Some(p.clone())),
-                    (Some(p), None) if op < 1.0 => self.faded(p, op).or_else(|| Some(p.clone())),
-                    (other, _) => other.clone(),
-                };
+                let shown = asset.as_ref().map(|p| self.picture_with_opacity(p, i.filter.as_ref(), op));
                 let focused = match (&asset, &shown, i.focus, place.w.and_then(|w| w.pt()), place.h.and_then(|h| h.pt())) {
                     (Some(orig), Some(p), Some((fx, fy)), Some(bw), Some(bh)) if i.fit.as_deref().unwrap_or("cover") == "cover" => {
-                        self.assets.read(orig).and_then(|d| crate::glyphs::image_size(&d)).map(|(iw, ih)| {
+                        self.assets.header_info(orig).map(|info| {
+                            let (iw, ih) = (info.width, info.height);
                             let scale = (bw / iw as f64).max(bh / ih as f64);
                             let (sw, sh) = (iw as f64 * scale, ih as f64 * scale);
                             format!(
@@ -397,11 +404,9 @@ impl Gen<'_> {
     /// A copy of the picture at `path` with its opacity scaled: an SVG
     /// wrapped in a translucent group, a raster image with its alpha
     /// multiplied. Kept between builds, so edits stay fast.
-    fn faded(&mut self, path: &str, opacity: f64) -> Option<String> {
-        type Entry = ((String, u64, u128), Vec<u8>, &'static str);
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<Entry>>> = std::sync::OnceLock::new();
+    pub(crate) fn faded(&mut self, path: &str, opacity: f64) -> Option<String> {
         let key = (path.to_string(), (opacity * 1000.0).round() as u64, self.assets.version(path)?);
-        let cache = CACHE.get_or_init(Default::default);
+        let cache = FADED_CACHE.get_or_init(Default::default);
         if let Some((_, data, ext)) = cache.lock().ok()?.iter().find(|(k, _, _)| *k == key).cloned() {
             return Some(self.file(ext, data));
         }
@@ -410,13 +415,7 @@ impl Gen<'_> {
             let svg = std::str::from_utf8(&bytes).ok()?;
             (svg_group(svg, &format!(r#"opacity="{}""#, num(opacity))).into_bytes(), "svg")
         } else {
-            let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-            for px in img.pixels_mut() {
-                px.0[3] = (px.0[3] as f64 * opacity).round() as u8;
-            }
-            let mut out = Vec::new();
-            image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
-            (out, "png")
+            crate::tone::apply_with_opacity(&bytes, None, opacity)?
         };
         if let Ok(mut c) = cache.lock() {
             if c.len() >= 32 {
@@ -428,8 +427,9 @@ impl Gen<'_> {
     }
 
     pub fn file(&mut self, ext: &str, data: Vec<u8>) -> String {
-        self.files += 1;
-        self.virt.insert(&format!("f{}.{ext}", self.files), data)
+        let path = self.virt.insert_hashed(ext, data);
+        self.virt_keys.insert(path.clone());
+        path
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -475,9 +475,14 @@ impl Gen<'_> {
                 .collect()
         };
 
+        let frame_w_pt = if !auto_w && t.columns.unwrap_or(1) <= 1 && !shrink && !fit_width && !scaled {
+            place.w.and_then(|l| l.pt()).map(|v| (v - il - ir).max(0.0))
+        } else {
+            None
+        };
         let saved_notes = self.notes.take();
         let saved_hug = std::mem::replace(&mut self.hug, fit_width || auto_w);
-        let mut content = self.capture(|g2| g2.flow(&blocks, &st, shrink || fit_width || scaled));
+        let mut content = self.capture(|g2| g2.flow_with_width(&blocks, &st, shrink || fit_width || scaled, frame_w_pt));
         self.hug = saved_hug;
         self.notes = saved_notes;
         if let Some(cols) = t.columns.filter(|c| *c > 1) {
@@ -502,9 +507,7 @@ impl Gen<'_> {
         let top_aligned = !matches!(t.valign.as_deref(), Some("middle") | Some("center") | Some("bottom"));
         let inline_ov = match (hi, shrink, &place.id) {
             (Some(h), false, Some(id)) if self.labels && top_aligned && t.columns.unwrap_or(1) <= 1 => {
-                let idx = self.overflows.len();
-                self.overflows.push((id.clone(), h));
-                Some(idx)
+                Some(self.register_overflow(id.clone(), h))
             }
             _ => None,
         };
@@ -513,11 +516,11 @@ impl Gen<'_> {
         // For top-aligned fixed-height frames, lay the content out inside an
         // unconstrained block so its labelled frame keeps its true height and
         // overflow is read directly after layout (no second `measure` pass).
-        let inner = match (t.valign.as_deref(), inline_ov) {
+        let inner = match (t.valign.as_deref(), inline_ov.as_deref()) {
             (Some("middle") | Some("center"), _) if hi.is_some() => format!("align(horizon, block(width: 100%, {{ set align(top); {inner} }}))"),
             (Some("bottom"), _) if hi.is_some() => format!("align(bottom, block(width: 100%, {{ set align(top); {inner} }}))"),
-            (_, Some(idx)) => format!(
-                "block(width: {ov_w}, height: 100000pt, breakable: false, spacing: 0pt, [#block(width: {ov_w}, breakable: false, spacing: 0pt, {inner})<mt-ov-{idx}>])"
+            (_, Some(key)) => format!(
+                "block(width: {ov_w}, height: 100000pt, breakable: false, spacing: 0pt, [#block(width: {ov_w}, breakable: false, spacing: 0pt, {inner})<mt-ov-{key}>])"
             ),
             (_, None) => inner,
         };

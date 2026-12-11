@@ -7,6 +7,8 @@
 //! previewer) no longer sees text there: display type may run into the
 //! margins and the bleed without failing a print check.
 
+use std::collections::HashMap;
+
 use typst::model::Document;
 use typst::layout::{Abs, Frame, FrameItem, Point};
 use typst::text::TextItem;
@@ -68,14 +70,20 @@ pub fn clip_curve(shape: &str, w: f64, h: f64) -> Result<Curve, String> {
 }
 
 /// The document with `effects` applied (unchanged when there are none).
-pub fn apply(doc: PagedDocument, effects: &[Effect]) -> PagedDocument {
+pub fn apply(doc: PagedDocument, effects: &HashMap<u64, Effect>) -> PagedDocument {
     if effects.is_empty() {
+        return doc;
+    }
+    let root = Effect::new(1.0, false);
+    if !doc.pages().iter().any(|p| has_effect(&p.frame, effects, &root)) {
         return doc;
     }
     let mut pages = doc.pages().to_vec();
     let mut changed = false;
     for page in &mut pages {
-        changed |= visit(&mut page.frame, effects, Effect::new(1.0, false));
+        if has_effect(&page.frame, effects, &root) {
+            changed |= visit(&mut page.frame, effects, root.clone());
+        }
     }
     if !changed {
         return doc;
@@ -83,20 +91,50 @@ pub fn apply(doc: PagedDocument, effects: &[Effect]) -> PagedDocument {
     PagedDocument::new(pages.into_iter().collect(), doc.info().clone())
 }
 
-/// The effect index of a group's label, if it is one of ours.
-fn index_of(frame_label: Option<typst::foundations::Label>) -> Option<usize> {
+/// The effect key of a group's label (`mt-fx-<hex>`), if it is one of ours.
+fn key_of(frame_label: Option<typst::foundations::Label>) -> Option<u64> {
     let label = frame_label?;
-    label.resolve().as_str().strip_prefix("mt-fx-")?.parse().ok()
+    u64::from_str_radix(label.resolve().as_str().strip_prefix("mt-fx-")?, 16).ok()
 }
 
-fn visit(frame: &mut Frame, effects: &[Effect], active: Effect) -> bool {
+/// Read-only pre-check so frames without active effects keep their shared `Arc`
+/// untouched (avoiding deep clones and preserving `page_prints` pointer caching).
+fn has_effect(frame: &Frame, effects: &HashMap<u64, Effect>, active: &Effect) -> bool {
+    for (_, item) in frame.items() {
+        match item {
+            FrameItem::Group(g) => {
+                let mut a = active.clone();
+                a.clip = None;
+                if let Some(e) = key_of(g.label).and_then(|k| effects.get(&k)) {
+                    if e.clip.is_some() {
+                        return true;
+                    }
+                    a.opacity *= e.opacity;
+                    a.outline |= e.outline;
+                }
+                if has_effect(&g.frame, effects, &a) {
+                    return true;
+                }
+            }
+            FrameItem::Text(_) if active.outline || active.opacity < 1.0 => return true,
+            FrameItem::Shape(_, _) if active.opacity < 1.0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn visit(frame: &mut Frame, effects: &HashMap<u64, Effect>, active: Effect) -> bool {
+    if !has_effect(frame, effects, &active) {
+        return false;
+    }
     let mut changed = false;
     frame.retain(|item| {
         match item {
             FrameItem::Group(g) => {
                 let mut a = active.clone();
                 a.clip = None;
-                if let Some(e) = index_of(g.label).and_then(|i| effects.get(i)) {
+                if let Some(e) = key_of(g.label).and_then(|k| effects.get(&k)) {
                     a.opacity *= e.opacity;
                     a.outline |= e.outline;
                     if let Some(c) = &e.clip {

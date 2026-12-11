@@ -159,11 +159,24 @@ pub fn build_from(session: &Session, paths: &Paths, fonts: Arc<Fonts>, opts: &Op
             // The pictures' descriptions, page by page, for pages whose words are live.
             let mut alts: HashMap<usize, Vec<String>> = HashMap::new();
             if opts.live_text {
-                for item in matenadar_typst::inspect::items(session) {
-                    if let matenadar_typst::inspect::Kind::Image { image, .. } = &item.kind
-                        && let Some(a) = image.alt().filter(|a| !a.trim().is_empty())
-                    {
-                        alts.entry(item.page).or_default().push(a.to_string());
+                fn collect_alts(frame: &typst::layout::Frame, out: &mut Vec<String>) {
+                    for (_, item) in frame.items() {
+                        match item {
+                            typst::layout::FrameItem::Group(g) => collect_alts(&g.frame, out),
+                            typst::layout::FrameItem::Image(img, _, _) => {
+                                if let Some(a) = img.alt().filter(|a| !a.trim().is_empty()) {
+                                    out.push(a.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for (i, page) in session.layout().pages().iter().enumerate() {
+                    let mut list = Vec::new();
+                    collect_alts(&page.frame, &mut list);
+                    if !list.is_empty() {
+                        alts.insert(i + 1, list);
                     }
                 }
             }
@@ -304,14 +317,29 @@ impl<'a> PageTexts<'a> {
 
     fn get(&self, page: usize) -> String {
         let texts = self.texts.get_or_init(|| {
-            let mut texts: HashMap<usize, String> = HashMap::new();
-            for item in matenadar_typst::inspect::items(self.session) {
-                if let matenadar_typst::inspect::Kind::Text { text: t, .. } = &item.kind {
-                    let text = texts.entry(item.page).or_default();
-                    if !text.is_empty() && !text.ends_with(' ') {
-                        text.push(' ');
+            fn collect_text(frame: &typst::layout::Frame, out: &mut String) {
+                for (_, item) in frame.items() {
+                    match item {
+                        typst::layout::FrameItem::Group(g) => collect_text(&g.frame, out),
+                        typst::layout::FrameItem::Text(t) => {
+                            let piece = t.text.trim();
+                            if !piece.is_empty() {
+                                if !out.is_empty() && !out.ends_with(' ') {
+                                    out.push(' ');
+                                }
+                                out.push_str(piece);
+                            }
+                        }
+                        _ => {}
                     }
-                    text.push_str(t.trim());
+                }
+            }
+            let mut texts: HashMap<usize, String> = HashMap::new();
+            for (i, p) in self.session.layout().pages().iter().enumerate() {
+                let mut text = String::new();
+                collect_text(&p.frame, &mut text);
+                if !text.is_empty() {
+                    texts.insert(i + 1, text);
                 }
             }
             texts

@@ -18,11 +18,11 @@ for arg in "$@"; do
   esac
 done
 
-CARGO_INCREMENTAL=0 cargo build --profile wasm --target wasm32-unknown-unknown -p matenadar-wasm $features
+CARGO_INCREMENTAL=0 RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=${HOME}=/ --remap-path-prefix=$(pwd)=/matenadar ${RUSTFLAGS:-}" cargo build --profile wasm --target wasm32-unknown-unknown -p matenadar-wasm $features
 mkdir -p dist packages/wasm/dist
 built=target/wasm32-unknown-unknown/wasm/matenadar_wasm.wasm
 if command -v wasm-opt >/dev/null; then
-  wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals "$built" -o dist/matenadar.wasm
+  wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --strip-debug --strip-producers "$built" -o dist/matenadar.wasm
 else
   cp "$built" dist/matenadar.wasm
 fi

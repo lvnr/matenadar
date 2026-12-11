@@ -8,12 +8,12 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use typst::layout::{Abs, Frame, FrameItem, Point, Transform};
-use typst::syntax::{Source, Span, SyntaxKind};
+use typst::syntax::Span;
 
 use crate::editor::PageRect;
-use crate::generate::SourceMap;
+use crate::generate::Generated;
 use crate::inspect::Rect;
-use crate::session::Session;
+use crate::session::{Session, SpanLoc};
 
 /// A caret: the left edge of a place in the words, as tall as its line.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -39,40 +39,23 @@ struct GlyphBox {
     end: usize,
 }
 
-/// Where a span's text sits in the program: its start, and whether it is
-/// plain text (a glyph's span offset counts within it) or something else,
-/// such as an escape, that draws as a whole.
-type SpanAt = Option<(usize, usize, bool)>;
-
 struct Tracer<'a> {
-    source: &'a Source,
-    map: &'a SourceMap,
+    spans: &'a HashMap<Span, SpanLoc>,
+    generated: &'a Generated,
     id: &'a str,
-    spans: HashMap<Span, SpanAt>,
 }
 
 impl Tracer<'_> {
-    fn span_at(&mut self, span: Span) -> SpanAt {
-        if let Some(at) = self.spans.get(&span) {
-            return *at;
-        }
-        let at = (span.id() == Some(self.source.id()))
-            .then(|| self.source.find(span))
-            .flatten()
-            .map(|node| (node.offset(), node.len(), node.kind() == SyntaxKind::Text));
-        self.spans.insert(span, at);
-        at
-    }
-
     /// The bytes of the node's plain text a glyph draws, if it is the node's.
-    fn range(&mut self, span: Span, offset: u16, len: usize) -> Option<(usize, usize)> {
-        let (node_start, node_len, text) = self.span_at(span)?;
-        let (src, src_len) = if text { (node_start + offset as usize, len) } else { (node_start, node_len) };
-        let (node, start) = self.map.locate(src)?;
+    fn range(&self, span: Span, offset: u16, len: usize) -> Option<(usize, usize)> {
+        let loc = self.spans.get(&span)?;
+        let map = self.generated.map_for(loc.file)?;
+        let (src, src_len) = if loc.is_text { (loc.offset + offset as usize, len) } else { (loc.offset, loc.len) };
+        let (node, start) = map.locate(src)?;
         if node != self.id {
             return None;
         }
-        let end = match self.map.locate(src + src_len) {
+        let end = match map.locate(src + src_len) {
             Some((n, e)) if n == self.id && e >= start => e,
             _ => start + len,
         };
@@ -117,7 +100,7 @@ impl Tracer<'_> {
 
 /// The node's glyphs on the pages it reaches (or on one page), in reading order.
 fn glyphs(s: &Session, id: &str, only: Option<usize>) -> Vec<GlyphBox> {
-    let mut tracer = Tracer { source: s.world().main_source(), map: &s.generated().map, id, spans: HashMap::new() };
+    let mut tracer = Tracer { spans: s.span_index(), generated: s.generated(), id };
     let pages = s.layout().pages();
     let mut out = Vec::new();
     match only {

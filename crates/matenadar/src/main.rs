@@ -162,18 +162,22 @@ fn run() -> Result<ExitCode> {
             let dpi: f32 = args.get("--dpi").map(str::parse).transpose()?.unwrap_or(100.0);
             let bleed = args.flag("--bleed");
             if let Some(dir) = args.get("--png") {
+                use rayon::prelude::*;
                 fs::create_dir_all(dir)?;
-                for p in &wanted {
-                    let png = s.png(*p, dpi, bleed).ok_or_else(|| anyhow!("no page {p}"))?;
+                wanted.par_iter().try_for_each(|&p| -> Result<()> {
+                    let png = s.png(p, dpi, bleed).ok_or_else(|| anyhow!("no page {p}"))?;
                     fs::write(Path::new(dir).join(format!("p-{p:03}.png")), png)?;
-                }
+                    Ok(())
+                })?;
             }
             if let Some(dir) = args.get("--svg") {
+                use rayon::prelude::*;
                 fs::create_dir_all(dir)?;
-                for p in &wanted {
-                    let svg = s.svg(*p, bleed).ok_or_else(|| anyhow!("no page {p}"))?;
+                wanted.par_iter().try_for_each(|&p| -> Result<()> {
+                    let svg = s.svg(p, bleed).ok_or_else(|| anyhow!("no page {p}"))?;
                     fs::write(Path::new(dir).join(format!("p-{p:03}.svg")), svg)?;
-                }
+                    Ok(())
+                })?;
             }
             let issues = if args.flag("--check") { check(&s, &check_options(&args)?) } else { Vec::new() };
             let total = start.elapsed();

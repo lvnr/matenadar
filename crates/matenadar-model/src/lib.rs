@@ -32,9 +32,9 @@ pub use block::{
     BarcodeBlock, Block, ChartBlock, Grid, Inline, LayoutCell, Row, RuleBlock, Run,
 };
 pub use component::Component;
-pub use element::{Element, Place};
+pub use element::{BlendMode, Clip, ClipSpec, ClipText, Element, ImageMask, Place, Shadow};
 pub use ops::{Op, OpError};
-pub use style::{Design, MASTER_PRESETS, Master, Style, TextStyle, master_preset_size};
+pub use style::{Design, MASTER_PRESETS, Master, SpotColor, Style, TextStyle, master_preset_size};
 pub use units::{Color, Length};
 pub use validate::{Problem, validate};
 pub use widgets::{BarcodeEl, BarcodeSpec, ChartEl, ChartSeries, ChartSpec};

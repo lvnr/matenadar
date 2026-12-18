@@ -135,10 +135,87 @@ impl Color {
         self.0.trim() == "none"
     }
 
-    /// Checks the colour's syntax. A bare name must be one of `names`.
-    pub fn check(&self, names: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    /// Splits a tint suffix like `"gold-foil@60%"` into `("gold-foil", Some(60.0))`.
+    pub fn split_tint(s: &str) -> (&str, Option<f64>) {
+        let s = s.trim();
+        if let Some((base, rest)) = s.rsplit_once('@')
+            && !base.is_empty()
+            && let Some(pct_str) = rest.strip_suffix('%')
+            && let Ok(pct) = pct_str.trim().parse::<f64>()
+            && pct.is_finite()
+        {
+            return (base.trim(), Some(pct));
+        }
+        (s, None)
+    }
+
+    /// Parses an inline spot colour call:
+    /// - `spot("PANTONE 871 C", cmyk(0%, 22%, 75%, 10%))`
+    /// - `spot("FOIL_GOLD", #c9a24b, 80%)`
+    /// - `spot(none, #ff00ff)`
+    /// Returns `(name, fallback, tint_pct)`.
+    pub fn parse_spot(s: &str) -> Option<Result<(Option<String>, String, f64), String>> {
+        let s = s.trim();
+        let inner = s.strip_prefix("spot(")?;
+        let Some(inner) = inner.strip_suffix(')') else {
+            return Some(Err(format!("\"{s}\" is missing closing ')' in spot(...)")));
+        };
+        // Split top-level comma-separated args (respecting nested parens and quotes).
+        let mut args = Vec::new();
+        let mut depth = 0usize;
+        let mut in_quotes = false;
+        let mut esc = false;
+        let mut start = 0usize;
+        for (i, ch) in inner.char_indices() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_quotes => esc = true,
+                '"' => in_quotes = !in_quotes,
+                '(' if !in_quotes => depth += 1,
+                ')' if !in_quotes => depth = depth.saturating_sub(1),
+                ',' if !in_quotes && depth == 0 => {
+                    args.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        args.push(inner[start..].trim());
+        if !(2..=3).contains(&args.len()) {
+            return Some(Err(format!("\"{s}\": spot() takes 2 or 3 arguments: spot(name, fallback[, tint%])")));
+        }
+        let raw_name = args[0];
+        let name = if raw_name == "none" || raw_name == "null" {
+            None
+        } else if raw_name.starts_with('"') && raw_name.ends_with('"') && raw_name.len() >= 2 {
+            let unquoted = &raw_name[1..raw_name.len() - 1];
+            if unquoted.trim().is_empty() {
+                return Some(Err(format!("\"{s}\": spot colorant name cannot be empty")));
+            }
+            Some(unquoted.replace("\\\"", "\"").replace("\\\\", "\\"))
+        } else {
+            return Some(Err(format!("\"{s}\": spot colorant name must be a quoted string or none")));
+        };
+        let fallback = args[1].to_string();
+        let tint = if let Some(t) = args.get(2) {
+            let raw = t.strip_suffix('%').unwrap_or(t).trim();
+            match raw.parse::<f64>() {
+                Ok(v) if v.is_finite() && (0.0..=100.0).contains(&v) => v,
+                _ => return Some(Err(format!("\"{s}\": spot tint must be between 0% and 100%"))),
+            }
+        } else {
+            100.0
+        };
+        Some(Ok((name, fallback, tint)))
+    }
+
+    /// Checks whether this colour is a valid process colour (no spot, no named lookup).
+    pub fn check_process(&self) -> Result<(), String> {
         let s = self.0.trim();
-        if s == "none" || names(s) {
+        if s == "none" {
             return Ok(());
         }
         if let Some(hex) = s.strip_prefix('#') {
@@ -155,7 +232,34 @@ impl Color {
                 return Err(format!("\"{s}\" is not a valid colour function"));
             }
         }
-        Err(format!("unknown colour \"{s}\": not a hex colour, a colour function, or a name in design.colors"))
+        Err(format!("unknown colour \"{s}\": not a hex colour or colour function"))
+    }
+
+    /// Checks the colour's syntax. A bare name must be one of `names` (design colors or spots).
+    pub fn check(&self, names: &dyn Fn(&str) -> bool) -> Result<(), String> {
+        let s = self.0.trim();
+        if s == "none" || names(s) {
+            return Ok(());
+        }
+        let (base, tint) = Self::split_tint(s);
+        if let Some(pct) = tint {
+            if !(0.0..=100.0).contains(&pct) {
+                return Err(format!("\"{s}\": colour tint must be between 0% and 100%"));
+            }
+            if names(base) {
+                return Ok(());
+            }
+        }
+        if let Some(parsed) = Self::parse_spot(s) {
+            let (_, fallback, _) = parsed?;
+            if fallback == "none" {
+                return Err(format!("\"{s}\": spot fallback must be a visible process colour"));
+            }
+            return Color(fallback).check_process();
+        }
+        self.check_process().map_err(|_| {
+            format!("unknown colour \"{s}\": not a hex colour, a colour function, or a name in design.colors / design.spots")
+        })
     }
 }
 

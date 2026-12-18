@@ -8,27 +8,52 @@
 //! margins and the bleed without failing a print check.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use typst::model::Document;
 use typst::layout::{Abs, Frame, FrameItem, Point};
 use typst::text::TextItem;
-use typst::visualize::{Curve, FillRule, FixedStroke, Geometry, Paint, Shape};
+use typst::visualize::{Curve, FillRule, FixedStroke, Geometry, Gradient, Paint, Shape};
 use typst_layout::PagedDocument;
 
 /// One labelled element's effects.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Effect {
-    /// Multiplies the alpha of every paint inside.
+    /// Multiplies the alpha of paints (or whole group when composited/isolated).
     pub opacity: f32,
-    /// Text inside becomes outlines.
+    /// Text inside becomes vector glyph outlines.
     pub outline: bool,
     /// Content is clipped to this shape, in the element's coordinates.
     pub clip: Option<Curve>,
+    /// Optional compositing blend mode against layers behind.
+    pub blend: Option<matenadar_model::BlendMode>,
+    /// Composite children as an isolated transparency group before fading/blending.
+    pub isolate: bool,
+    /// Optional Gaussian backdrop blur radius in points (frosted glass).
+    pub backdrop_blur_pt: Option<f64>,
+    /// Curve in local element coordinates clipping the blurred backdrop (e.g. rounded rect / ellipse).
+    pub backdrop_clip: Option<Curve>,
 }
 
 impl Effect {
     pub fn new(opacity: f32, outline: bool) -> Self {
-        Effect { opacity, outline, clip: None }
+        Effect {
+            opacity,
+            outline,
+            clip: None,
+            blend: None,
+            isolate: false,
+            backdrop_blur_pt: None,
+            backdrop_clip: None,
+        }
+    }
+
+    /// Whether this effect requires compositing (non-normal blend mode,
+    /// isolated transparency group, or Gaussian backdrop blur).
+    pub fn needs_compositing(&self) -> bool {
+        self.blend.is_some_and(|b| !b.is_normal())
+            || self.isolate
+            || self.backdrop_blur_pt.is_some_and(|r| r > 0.0)
     }
 }
 
@@ -92,9 +117,35 @@ pub fn apply(doc: PagedDocument, effects: &HashMap<u64, Effect>) -> PagedDocumen
 }
 
 /// The effect key of a group's label (`mt-fx-<hex>`), if it is one of ours.
-fn key_of(frame_label: Option<typst::foundations::Label>) -> Option<u64> {
+pub fn key_of(frame_label: Option<typst::foundations::Label>) -> Option<u64> {
     let label = frame_label?;
     u64::from_str_radix(label.resolve().as_str().strip_prefix("mt-fx-")?, 16).ok()
+}
+
+/// Fast check whether `frame` contains any labelled group requiring compositing
+/// (blend mode, isolated transparency group, or backdrop blur).
+pub fn has_compositing(frame: &Frame, effects: &HashMap<u64, Effect>) -> bool {
+    if effects.is_empty() || !effects.values().any(Effect::needs_compositing) {
+        return false;
+    }
+    frame_has_compositing(frame, effects)
+}
+
+fn frame_has_compositing(frame: &Frame, effects: &HashMap<u64, Effect>) -> bool {
+    for (_, item) in frame.items() {
+        if let FrameItem::Group(g) = item {
+            if key_of(g.label)
+                .and_then(|k| effects.get(&k))
+                .is_some_and(Effect::needs_compositing)
+            {
+                return true;
+            }
+            if frame_has_compositing(&g.frame, effects) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Read-only pre-check so frames without active effects keep their shared `Arc`
@@ -109,7 +160,9 @@ fn has_effect(frame: &Frame, effects: &HashMap<u64, Effect>, active: &Effect) ->
                     if e.clip.is_some() {
                         return true;
                     }
-                    a.opacity *= e.opacity;
+                    if !e.needs_compositing() {
+                        a.opacity *= e.opacity;
+                    }
                     a.outline |= e.outline;
                 }
                 if has_effect(&g.frame, effects, &a) {
@@ -135,7 +188,9 @@ fn visit(frame: &mut Frame, effects: &HashMap<u64, Effect>, active: Effect) -> b
                 let mut a = active.clone();
                 a.clip = None;
                 if let Some(e) = key_of(g.label).and_then(|k| effects.get(&k)) {
-                    a.opacity *= e.opacity;
+                    if !e.needs_compositing() {
+                        a.opacity *= e.opacity;
+                    }
                     a.outline |= e.outline;
                     if let Some(c) = &e.clip {
                         g.clip = Some(c.clone());
@@ -181,10 +236,27 @@ fn fade_shape(shape: &mut Shape, opacity: f32) {
     }
 }
 
-/// A solid paint with its alpha multiplied (gradients and tilings are kept).
+/// Scales the alpha of solid paints and gradient stops (spot colors and tilings are kept).
 fn fade(paint: &Paint, opacity: f32) -> Paint {
     match paint {
-        Paint::Solid(c) => Paint::Solid(c.clone().with_alpha(c.alpha().unwrap_or(1.0) * opacity)),
+        Paint::Solid(c) => match c.alpha() {
+            Some(a) => Paint::Solid(c.clone().with_alpha((a * opacity).clamp(0.0, 1.0))),
+            None => Paint::Solid(c.clone()),
+        },
+        Paint::Gradient(g) => {
+            let mut g = g.clone();
+            let stops = match &mut g {
+                Gradient::Linear(l) => &mut Arc::make_mut(l).stops,
+                Gradient::Radial(r) => &mut Arc::make_mut(r).stops,
+                Gradient::Conic(c) => &mut Arc::make_mut(c).stops,
+            };
+            for (col, _) in stops {
+                if let Some(a) = col.alpha() {
+                    *col = col.clone().with_alpha((a * opacity).clamp(0.0, 1.0));
+                }
+            }
+            Paint::Gradient(g)
+        }
         other => other.clone(),
     }
 }

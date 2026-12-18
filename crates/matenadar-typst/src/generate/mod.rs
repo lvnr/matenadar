@@ -52,6 +52,8 @@ pub struct Generated {
     pub overflows: HashMap<u64, (String, f64)>,
     /// Lazy raster image specs keyed by `hash128(placeholder_svg_bytes)`.
     pub lazy_images: HashMap<u128, LazyImageSpec>,
+    /// Lazy soft drop shadow specs keyed by `hash128(placeholder_svg_bytes)`.
+    pub lazy_shadows: HashMap<u128, crate::blur::ShadowSpec>,
     /// Virtual `/@mt/...` paths referenced by this build (for pruning stale entries).
     pub virt_keys: HashSet<String>,
 }
@@ -295,6 +297,7 @@ pub(crate) struct Gen<'a> {
     pub effects: HashMap<u64, crate::effects::Effect>,
     pub overflows: HashMap<u64, (String, f64)>,
     pub lazy_images: HashMap<u128, LazyImageSpec>,
+    pub lazy_shadows: HashMap<u128, crate::blur::ShadowSpec>,
     pub virt_keys: HashSet<String>,
     /// Hyphenation exceptions: a lowercase word and the character counts
     /// before its allowed breaks.
@@ -363,7 +366,7 @@ impl<'a> Gen<'a> {
             fonts,
             virt,
             assets,
-            pal: Palette { names: &doc.design.colors },
+            pal: Palette { names: &doc.design.colors, spots: &doc.design.spots },
             out: String::with_capacity(64 * 1024),
             map: SourceMap::default(),
             problems: Vec::new(),
@@ -383,6 +386,7 @@ impl<'a> Gen<'a> {
             effects: HashMap::new(),
             overflows: HashMap::new(),
             lazy_images: HashMap::new(),
+            lazy_shadows: HashMap::new(),
             virt_keys: HashSet::new(),
             hyphenation: exceptions(doc),
             hyphenating: false,
@@ -409,7 +413,16 @@ impl<'a> Gen<'a> {
     /// never shifts labels on untouched pages.
     pub fn with_effect(&mut self, body: &str, effect: crate::effects::Effect) -> String {
         let clip_hash = effect.clip.as_ref().map(|c| typst::utils::hash128(&format!("{c:?}")));
-        let key = typst::utils::hash128(&(effect.opacity.to_bits(), effect.outline, clip_hash)) as u64;
+        let bclip_hash = effect.backdrop_clip.as_ref().map(|c| typst::utils::hash128(&format!("{c:?}")));
+        let key = typst::utils::hash128(&(
+            effect.opacity.to_bits(),
+            effect.outline,
+            clip_hash,
+            effect.blend.map(|b| b.as_str()),
+            effect.isolate,
+            effect.backdrop_blur_pt.map(f64::to_bits),
+            bclip_hash,
+        )) as u64;
         self.effects.entry(key).or_insert(effect);
         format!("[#box({body})<mt-fx-{key:016x}>]")
     }
@@ -847,6 +860,7 @@ impl<'a> Gen<'a> {
             effects: self.effects,
             overflows: self.overflows,
             lazy_images: self.lazy_images,
+            lazy_shadows: self.lazy_shadows,
             virt_keys: self.virt_keys,
         }
     }

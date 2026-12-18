@@ -10,6 +10,55 @@ use crate::block::{Block, Inline};
 use crate::style::{Border, Fill, Insets, Radius, Stroke, TextStyle};
 use crate::units::{Color, Degrees, Length};
 
+/// Compositing blend mode (PDF 1.4 / CSS / Figma standard separable & non-separable modes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "normal",
+            BlendMode::Multiply => "multiply",
+            BlendMode::Screen => "screen",
+            BlendMode::Overlay => "overlay",
+            BlendMode::Darken => "darken",
+            BlendMode::Lighten => "lighten",
+            BlendMode::ColorDodge => "color-dodge",
+            BlendMode::ColorBurn => "color-burn",
+            BlendMode::HardLight => "hard-light",
+            BlendMode::SoftLight => "soft-light",
+            BlendMode::Difference => "difference",
+            BlendMode::Exclusion => "exclusion",
+            BlendMode::Hue => "hue",
+            BlendMode::Saturation => "saturation",
+            BlendMode::Color => "color",
+            BlendMode::Luminosity => "luminosity",
+        }
+    }
+
+    pub fn is_normal(self) -> bool {
+        matches!(self, BlendMode::Normal)
+    }
+}
+
 /// Where an element sits. `x`/`y` place the corner named by `anchor`
 /// (top-left by default). Rotation turns the element about its centre.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -43,7 +92,8 @@ pub struct Place {
     /// Marks the element as art that may cross the trim (no margin checks).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decorative: Option<bool>,
-    /// A hard shadow: a copy of the element's box in a colour, offset.
+    /// A drop shadow: hard offset by default, or soft feathered Gaussian shadow
+    /// when `blur` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow: Option<Shadow>,
     /// The point `rotate` turns about: an anchor word (`"top-left"`,
@@ -55,6 +105,18 @@ pub struct Place {
     /// text, fills, strokes and drawings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
+    /// Compositing blend mode against elements drawn behind this one
+    /// (`"multiply"`, `"screen"`, `"overlay"`, `"soft-light"`…).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<BlendMode>,
+    /// Composite children together as an isolated transparency group before
+    /// blending/fading onto the page (prevents internal overlap seams on faded groups).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolate: Option<bool>,
+    /// Gaussian blur radius applied to the backdrop behind the element's box/shape
+    /// (frosted-glass cards and depth-of-field overlays).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_blur: Option<Length>,
     /// Where the element's stroke lies on its edge: `"center"` (default),
     /// `"inside"` (within the box, as CSS borders and most design tools
     /// draw it) or `"outside"`.
@@ -63,14 +125,47 @@ pub struct Place {
 }
 
 /// What content is clipped to: `true` for the element's box, `"ellipse"`
-/// for the ellipse in it, or SVG path data in points from its top-left
-/// corner (`"M 0 40 L 40 0 L 80 40 Z"`). Holes in a path need the opposite
-/// winding direction to its outline, as drawing tools write them.
+/// for the ellipse in it, SVG path data in points from its top-left corner
+/// (`"M 0 40 L 40 0 L 80 40 Z"`), a scaled path (`{"type": "path", "d": ..., "viewbox": ...}`),
+/// or text glyph outlines (`{"type": "text", "text": "AUTUMN", ...}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Clip {
     Box(bool),
     Shape(String),
+    Spec(ClipSpec),
+}
+
+/// Structured vector clip mask: a viewBox-scaled SVG path or shaped text glyphs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ClipSpec {
+    /// SVG path data, optionally scaled from `viewbox` (`[x, y, w, h]`) to the element's box.
+    Path {
+        d: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewbox: Option<[f64; 4]>,
+    },
+    /// Text outlines as an infinite-DPI vector clip mask (photo or gradient inside display type).
+    Text(ClipText),
+}
+
+/// Display typography used as a vector clip mask.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipText {
+    pub text: String,
+    #[serde(flatten)]
+    pub style: TextStyle,
+    /// Named character style to start from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span: Option<String>,
+    /// `"left"` (default), `"center"`, `"right"` within the element's width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    /// `"top"` (default), `"middle"` / `"center"`, `"bottom"` within the element's height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valign: Option<String>,
 }
 
 impl Clip {
@@ -78,12 +173,17 @@ impl Clip {
         matches!(self, Clip::Box(true))
     }
 
-    /// The shape, when it is not the box.
+    /// The inline shape string, when it is `Clip::Shape`.
     pub fn shape(&self) -> Option<&str> {
         match self {
             Clip::Shape(s) => Some(s.as_str()),
-            Clip::Box(_) => None,
+            _ => None,
         }
+    }
+
+    /// Whether this clip carries a non-box vector shape or text mask.
+    pub fn has_curve(&self) -> bool {
+        matches!(self, Clip::Shape(_) | Clip::Spec(_))
     }
 }
 
@@ -106,6 +206,12 @@ pub struct Shadow {
     pub dx: Length,
     pub dy: Length,
     pub color: Color,
+    /// Soft Gaussian blur radius (CSS/Figma convention: `0` or omitted = hard shadow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blur: Option<Length>,
+    /// Expands (positive) or contracts (negative) the shadow shape before blurring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<Length>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -322,6 +428,38 @@ impl Filter {
     }
 }
 
+/// A soft/alpha mask applied to a raster image lazily at render/export time:
+/// edge feathering, directional/radial gradient fade, or an external mask image.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImageMask {
+    /// Soft edge feather distance around the box/ellipse (e.g. `"24pt"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feather: Option<Length>,
+    /// `"rect"` (default) or `"ellipse"` for edge feathering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    /// Linear or radial alpha-fade gradient across the image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<crate::style::Gradient>,
+    /// Asset path to a grayscale or alpha mask image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
+    /// How `src` pixels map to opacity: `"luminance"` (default: white = opaque,
+    /// black = transparent) or `"alpha"` (mask image's own alpha channel).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Invert the resulting mask opacity (`1 - a`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invert: Option<bool>,
+}
+
+impl ImageMask {
+    pub fn is_empty(&self) -> bool {
+        self.feather.is_none() && self.gradient.is_none() && self.src.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImageEl {
@@ -344,9 +482,12 @@ pub struct ImageEl {
     pub stroke: Option<Border>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flip: Option<String>,
-    /// Show the picture through a shape (see `Clip`).
+    /// Show the picture through a shape or text outline (see `Clip`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip: Option<Clip>,
+    /// Soft alpha mask (feathered edge, gradient fade, or mask image); raster pictures only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask: Option<ImageMask>,
     /// Change the picture's tones (grey for black ink); raster pictures only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<Filter>,
@@ -395,6 +536,9 @@ pub struct ShapeEl {
     pub stroke: Option<Border>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub radius: Option<Radius>,
+    /// Optional vector clip (e.g. text-as-mask over a gradient rect).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<Clip>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -413,7 +557,8 @@ pub struct LineEl {
 }
 
 /// An SVG path (`d`) in a `w` × `h` box whose coordinates are points
-/// (or `viewbox` units when given).
+/// (or `viewbox` units when given). Supports solid colours, linear/radial
+/// gradients, spot colours, and optional image fills clipped to the path.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PathEl {
@@ -423,7 +568,19 @@ pub struct PathEl {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewbox: Option<[f64; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fill: Option<Color>,
+    pub fill: Option<Fill>,
+    /// `"non-zero"` (default) or `"even-odd"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_rule: Option<String>,
+    /// Optional raster or SVG image asset filling the path interior (clipped to `d`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Image fit when `image` is set: `"cover"` (default), `"contain"`, `"stretch"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit: Option<String>,
+    /// Focal point `(0..1, 0..1)` when `image` uses `"cover"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<(f64, f64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stroke: Option<Stroke>,
 }

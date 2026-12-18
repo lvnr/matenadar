@@ -667,21 +667,38 @@ fn build_epub(session: &Session, p: &Value) -> Result<Vec<u8>> {
 
 fn check_options(p: &Value) -> Result<CheckOptions> {
     let mut o = CheckOptions::default();
-    let len = |k: &str| -> Result<Option<f64>> {
-        match p.get(k) {
+    let parse_len = |v: Option<&Value>| -> Result<Option<f64>> {
+        match v {
             Some(Value::Number(n)) => Ok(n.as_f64()),
             Some(Value::String(s)) => Ok(Some(matenadar_model::Length::parse(s).map_err(|e| anyhow!(e))?.resolve(11.0, 0.0))),
-            _ => Ok(None),
+            Some(Value::Null) | None => Ok(None),
+            Some(other) => Err(anyhow!("expected a length string or number, got {other}")),
         }
     };
-    if let Some(v) = len("safe")? {
+    if let Some(v) = parse_len(p.get("safe"))? {
         o.safe_pt = v;
     }
-    o.gutter_pt = len("gutter")?;
+    o.gutter_pt = parse_len(p.get("gutter"))?;
+    if let Some(val) = p.get("safe_insets")
+        && !val.is_null()
+    {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| anyhow!("safe_insets must be an object with optional top/right/bottom/left"))?;
+        o.safe_insets = Some(matenadar_typst::session::Sides {
+            top: parse_len(obj.get("top"))?.unwrap_or(0.0),
+            right: parse_len(obj.get("right"))?.unwrap_or(0.0),
+            bottom: parse_len(obj.get("bottom"))?.unwrap_or(0.0),
+            left: parse_len(obj.get("left"))?.unwrap_or(0.0),
+        });
+    }
     if let Some(ppi) = p.get("min_ppi").and_then(Value::as_f64) {
         o.min_ppi = ppi;
     }
     o.black_ink = p.get("ink").and_then(Value::as_str) == Some("black");
+    if let Some(v) = p.get("check_overlaps").and_then(Value::as_bool) {
+        o.check_overlaps = v;
+    }
     Ok(o)
 }
 

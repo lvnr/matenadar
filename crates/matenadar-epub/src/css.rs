@@ -22,7 +22,7 @@ pub struct Css<'a> {
 impl<'a> Css<'a> {
     pub fn new(doc: &'a Document) -> Self {
         let base = doc.design.style("").text.size.and_then(|s| s.pt()).unwrap_or(11.0);
-        Css { doc, pal: Palette { names: &doc.design.colors }, base }
+        Css { doc, pal: Palette { names: &doc.design.colors, spots: &doc.design.spots }, base }
     }
 
     /// A length in a style of `size` points, as CSS.

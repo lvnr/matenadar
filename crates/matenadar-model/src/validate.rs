@@ -29,12 +29,33 @@ pub fn validate(doc: &Document) -> Vec<Problem> {
     let mut report = |path: &str, message: String| out.push(Problem { path: path.to_string(), message });
 
     // The design.
-    let color_name = |n: &str| d.colors.contains_key(n);
+    let color_name = |n: &str| d.colors.contains_key(n) || d.spots.contains_key(n);
     for (name, c) in &d.colors {
-        if d.colors.contains_key(c.0.trim()) {
+        if d.colors.contains_key(c.0.trim()) || d.spots.contains_key(c.0.trim()) {
             report(&format!("design.colors.{name}"), "a colour can't name another colour".into());
         } else if let Err(e) = c.check(&|_| false) {
             report(&format!("design.colors.{name}"), e);
+        }
+    }
+    for (name, sp) in &d.spots {
+        let path = format!("design.spots.{name}");
+        if d.colors.contains_key(name) {
+            report(&path, format!("spot colour \"{name}\" collides with design.colors.{name}"));
+        }
+        if let Some(n) = &sp.name
+            && n.trim().is_empty()
+        {
+            report(&format!("{path}.name"), "spot colorant name cannot be empty (omit or set null for none)".into());
+        }
+        if sp.fallback.is_none() {
+            report(&format!("{path}.fallback"), "a spot colour needs a visible process fallback colour".into());
+        } else if let Err(e) = sp.fallback.check_process() {
+            report(&format!("{path}.fallback"), e);
+        }
+        if let Some(t) = sp.tint
+            && (!t.is_finite() || !(0.0..=100.0).contains(&t))
+        {
+            report(&format!("{path}.tint"), "spot tint runs from 0 to 100".into());
         }
     }
     for (name, s) in &d.styles {
@@ -410,6 +431,19 @@ fn check_element(
         {
             report(&format!("{path}.opacity"), "opacity runs from 0 to 1".into());
         }
+        if let Some(b) = p.backdrop_blur
+            && b.pt().is_some_and(|v| v < 0.0)
+        {
+            report(&format!("{path}.backdrop_blur"), "backdrop_blur must be non-negative".into());
+        }
+        if let Some(sh) = &p.shadow {
+            check_color(&format!("{path}.shadow.color"), &sh.color, color_name, report);
+            if let Some(b) = sh.blur
+                && b.pt().is_some_and(|v| v < 0.0)
+            {
+                report(&format!("{path}.shadow.blur"), "shadow blur must be non-negative".into());
+            }
+        }
     }
     match e {
         Element::Text(t) => {
@@ -426,6 +460,9 @@ fn check_element(
             }
             if let Some(b) = &t.stroke {
                 check_border(&format!("{path}.stroke"), b, color_name, report);
+            }
+            if let Some(c) = &t.clip {
+                check_clip(&format!("{path}.clip"), c, d, color_name, report);
             }
             if let Some(s) = &t.scrim {
                 if let Some(c) = &s.color {
@@ -453,6 +490,12 @@ fn check_element(
             if let Some(Err(e)) = i.filter.as_ref().map(|c| c.check()) {
                 report(&format!("{path}.filter"), e);
             }
+            if let Some(c) = &i.clip {
+                check_clip(&format!("{path}.clip"), c, d, color_name, report);
+            }
+            if let Some(m) = &i.mask {
+                check_image_mask(&format!("{path}.mask"), m, color_name, report);
+            }
         }
         Element::Rect(s) | Element::Ellipse(s) => {
             need(&s.place, true, true, report);
@@ -461,6 +504,9 @@ fn check_element(
             }
             if let Some(b) = &s.stroke {
                 check_border(&format!("{path}.stroke"), b, color_name, report);
+            }
+            if let Some(c) = &s.clip {
+                check_clip(&format!("{path}.clip"), c, d, color_name, report);
             }
         }
         Element::Line(l) => {
@@ -471,7 +517,22 @@ fn check_element(
                 check_stroke(&format!("{path}.stroke"), s, color_name, report);
             }
         }
-        Element::Path(p) => need(&p.place, true, true, report),
+        Element::Path(p) => {
+            need(&p.place, true, true, report);
+            if let Some(f) = &p.fill {
+                check_fill(&format!("{path}.fill"), f, color_name, report);
+            }
+            if let Some(s) = &p.stroke {
+                check_stroke(&format!("{path}.stroke"), s, color_name, report);
+            }
+            check_word(&format!("{path}.fill_rule"), &p.fill_rule, &["non-zero", "even-odd"], report);
+            check_word(&format!("{path}.fit"), &p.fit, &["cover", "contain", "stretch"], report);
+            if let Some((fx, fy)) = p.focus
+                && !((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy))
+            {
+                report(&format!("{path}.focus"), "a focus is two fractions from 0 to 1".into());
+            }
+        }
         Element::Svg(s) => {
             if s.src.is_none() == s.markup.is_none() {
                 report(path, "an svg element needs either src or markup".into());
@@ -530,7 +591,17 @@ fn check_element(
                 report(&format!("{path}.style"), format!("no style \"{st}\""));
             }
         }
-        Element::Group(_) => {}
+        Element::Group(g) => {
+            if let Some(f) = &g.fill {
+                check_fill(&format!("{path}.fill"), f, color_name, report);
+            }
+            if let Some(b) = &g.stroke {
+                check_border(&format!("{path}.stroke"), b, color_name, report);
+            }
+            if let Some(c) = &g.clip {
+                check_clip(&format!("{path}.clip"), c, d, color_name, report);
+            }
+        }
         Element::Ruling(r) => {
             need(&r.place, true, true, report);
             check_word(&format!("{path}.pattern"), &r.pattern, &["lines", "dots", "grid", "graph", "isodots"], report);
@@ -747,6 +818,65 @@ fn check_border(path: &str, b: &Border, color_name: &dyn Fn(&str) -> bool, repor
                 }
             }
         }
+    }
+}
+
+fn check_clip(
+    path: &str,
+    c: &crate::element::Clip,
+    d: &crate::Design,
+    color_name: &dyn Fn(&str) -> bool,
+    report: &mut dyn FnMut(&str, String),
+) {
+    if let crate::element::Clip::Spec(spec) = c {
+        match spec {
+            crate::element::ClipSpec::Path { d: data, viewbox } => {
+                if data.trim().is_empty() {
+                    report(&format!("{path}.d"), "a path clip needs SVG path data (d)".into());
+                }
+                if let Some(vb) = viewbox
+                    && (vb[2] <= 0.0 || vb[3] <= 0.0)
+                {
+                    report(&format!("{path}.viewbox"), "clip viewbox width and height must be positive".into());
+                }
+            }
+            crate::element::ClipSpec::Text(t) => {
+                if t.text.is_empty() {
+                    report(&format!("{path}.text"), "a text clip needs text".into());
+                }
+                if let Some(sp) = &t.span
+                    && !d.spans.contains_key(sp)
+                {
+                    report(&format!("{path}.span"), format!("no character style \"{sp}\""));
+                }
+                check_word(&format!("{path}.align"), &t.align, &["left", "center", "right"], report);
+                check_word(&format!("{path}.valign"), &t.valign, &["top", "middle", "center", "bottom"], report);
+                check_text(path, &t.style, color_name, report);
+            }
+        }
+    }
+}
+
+fn check_image_mask(
+    path: &str,
+    m: &crate::element::ImageMask,
+    color_name: &dyn Fn(&str) -> bool,
+    report: &mut dyn FnMut(&str, String),
+) {
+    if let Some(f) = m.feather
+        && f.pt().is_some_and(|v| v < 0.0)
+    {
+        report(&format!("{path}.feather"), "mask feather must be non-negative".into());
+    }
+    check_word(&format!("{path}.shape"), &m.shape, &["rect", "ellipse"], report);
+    check_word(&format!("{path}.mode"), &m.mode, &["luminance", "alpha"], report);
+    if let Some(src) = &m.src
+        && src.trim().is_empty()
+    {
+        report(&format!("{path}.src"), "mask src cannot be empty".into());
+    }
+    if let Some(g) = &m.gradient {
+        check_fill(&format!("{path}.gradient"), &Fill::Gradient(g.clone()), color_name, report);
     }
 }
 

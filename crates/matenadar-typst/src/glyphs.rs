@@ -318,6 +318,255 @@ impl ttf_parser::OutlineBuilder for Pen<'_> {
     }
 }
 
+/// Converts a `kurbo::BezPath` (in points) into a `typst::visualize::Curve`,
+/// elevating quadratic Beziers cleanly to cubics.
+pub fn bezpath_to_curve(path: &kurbo::BezPath) -> typst::visualize::Curve {
+    use typst::layout::{Abs, Point};
+    use typst::visualize::Curve;
+
+    let pt = |p: kurbo::Point| Point::new(Abs::pt(p.x), Abs::pt(p.y));
+    let mut curve = Curve::new();
+    let mut last = kurbo::Point::ZERO;
+    let mut start = kurbo::Point::ZERO;
+    for el in path.elements() {
+        match *el {
+            kurbo::PathEl::MoveTo(p) => {
+                curve.move_(pt(p));
+                last = p;
+                start = p;
+            }
+            kurbo::PathEl::LineTo(p) => {
+                curve.line(pt(p));
+                last = p;
+            }
+            kurbo::PathEl::QuadTo(c, p) => {
+                let c1 = last + (c - last) * (2.0 / 3.0);
+                let c2 = p + (c - p) * (2.0 / 3.0);
+                curve.cubic(pt(c1), pt(c2), pt(p));
+                last = p;
+            }
+            kurbo::PathEl::CurveTo(c1, c2, p) => {
+                curve.cubic(pt(c1), pt(c2), pt(p));
+                last = p;
+            }
+            kurbo::PathEl::ClosePath => {
+                curve.close();
+                last = start;
+            }
+        }
+    }
+    curve
+}
+
+/// Parses SVG path data `d` and optionally maps coordinates from `viewbox`
+/// (`[vx, vy, vw, vh]`) into `[0..w_pt, 0..h_pt]` as a `typst::visualize::Curve`.
+pub fn scaled_clip_curve(
+    d: &str,
+    viewbox: Option<[f64; 4]>,
+    w_pt: f64,
+    h_pt: f64,
+) -> Result<typst::visualize::Curve, String> {
+    let mut path = kurbo::BezPath::from_svg(d)
+        .map_err(|e| format!("the clip path can't be read: {e}"))?;
+    if let Some([vx, vy, vw, vh]) = viewbox
+        && vw > 0.0
+        && vh > 0.0
+        && w_pt > 0.0
+        && h_pt > 0.0
+    {
+        let sx = w_pt / vw;
+        let sy = h_pt / vh;
+        path.apply_affine(kurbo::Affine::new([sx, 0.0, 0.0, sy, -vx * sx, -vy * sy]));
+    }
+    Ok(bezpath_to_curve(&path))
+}
+
+/// Shapes `spec.text` (supporting multi-line `\n`, OpenType `features`,
+/// variable-font `variations`, `tracking_pt`, `line_height`, horizontal `align`
+/// within `spec.width_pt`, and vertical `valign` within `box_h_pt`) and
+/// outlines every glyph directly into a `typst::visualize::Curve` for
+/// infinite-DPI vector text-as-mask clipping.
+pub fn text_clip_curve(
+    spec: &LetterSpec,
+    valign: f64,
+    box_h_pt: Option<f64>,
+) -> Result<typst::visualize::Curve, String> {
+    let data = spec.font.data();
+    let mut face = rustybuzz::Face::from_slice(data.as_slice(), spec.font.index())
+        .ok_or("the font can't be shaped")?;
+    let axes: Vec<ttf_parser::Tag> = face.variation_axes().into_iter().map(|a| a.tag).collect();
+    let variations: Vec<rustybuzz::Variation> = spec
+        .variations
+        .iter()
+        .map(|(tag, value)| rustybuzz::Variation { tag: ttf_parser::Tag::from_bytes(tag), value: *value })
+        .filter(|v| axes.contains(&v.tag))
+        .collect();
+    if !variations.is_empty() {
+        face.set_variations(&variations);
+    }
+    let upem = face.units_per_em() as f64;
+    if upem <= 0.0 {
+        return Err("the font has invalid units-per-em".into());
+    }
+    let scale = spec.size_pt / upem;
+    let m = VMetrics::of(spec.font);
+    let line_box = (m.ascender + m.descender) * spec.size_pt;
+    let advance_line = spec.line_height.max(m.ascender + m.descender) * spec.size_pt;
+    let features: Vec<rustybuzz::Feature> = spec
+        .features
+        .iter()
+        .filter_map(|f| {
+            let f = if let Some(off) = f.strip_prefix('-') { format!("{off}=0") } else { f.clone() };
+            f.parse().ok()
+        })
+        .collect();
+
+    let shape = |line: &str| {
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(line);
+        buf.guess_segment_properties();
+        let shaped = rustybuzz::shape(&face, &features, buf);
+        let mut x = 0.0;
+        let mut glyphs = Vec::new();
+        let count = shaped.glyph_infos().len();
+        for (i, (info, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
+            let adv = pos.x_advance as f64 * scale;
+            glyphs.push((
+                info.glyph_id as u16,
+                x,
+                pos.x_offset as f64 * scale,
+                pos.y_offset as f64 * scale,
+                adv,
+            ));
+            x += adv;
+            if i + 1 < count {
+                x += spec.tracking_pt;
+            }
+        }
+        (glyphs, x)
+    };
+
+    let mut curve = typst::visualize::Curve::new();
+    if let Some(path) = spec.path {
+        let along = Polyline::from_svg(path)?;
+        let (glyphs, line_w) = shape(&spec.text.replace('\n', " "));
+        let at = spec.start_pt.unwrap_or(along.length * spec.align);
+        let first = at - line_w * spec.align;
+        for &(gid, x, gx, gy, adv) in &glyphs {
+            let ((px, py), angle) = along.at(first + x + adv / 2.0);
+            let (sin, cos) = angle.sin_cos();
+            let mut pen = CurvePen {
+                curve: &mut curve,
+                ox: px,
+                oy: py,
+                s: scale,
+                u0: gx - adv / 2.0,
+                v0: -gy,
+                cos,
+                sin,
+                last: (0.0, 0.0),
+                start: (0.0, 0.0),
+            };
+            face.outline_glyph(ttf_parser::GlyphId(gid), &mut pen);
+        }
+    } else {
+        let mut lines = Vec::new();
+        let mut widest: f64 = 0.0;
+        for line in spec.text.split('\n') {
+            let (glyphs, w) = shape(line);
+            widest = widest.max(w);
+            lines.push((glyphs, w));
+        }
+        let width = spec.width_pt.unwrap_or(widest);
+        let total_h = if lines.len() <= 1 {
+            line_box
+        } else {
+            line_box + advance_line * (lines.len() - 1) as f64
+        };
+        let dy = box_h_pt.map(|bh| (bh - total_h) * valign.clamp(0.0, 1.0)).unwrap_or(0.0);
+        for (row, (glyphs, line_w)) in lines.iter().enumerate() {
+            let baseline = dy + m.ascender * spec.size_pt + advance_line * row as f64;
+            let dx = (width - line_w) * spec.align;
+            for &(gid, x, gx, gy, _) in glyphs {
+                let mut pen = CurvePen {
+                    curve: &mut curve,
+                    ox: dx + x + gx,
+                    oy: baseline - gy,
+                    s: scale,
+                    u0: 0.0,
+                    v0: 0.0,
+                    cos: 1.0,
+                    sin: 0.0,
+                    last: (0.0, 0.0),
+                    start: (0.0, 0.0),
+                };
+                face.outline_glyph(ttf_parser::GlyphId(gid), &mut pen);
+            }
+        }
+    }
+    Ok(curve)
+}
+
+struct CurvePen<'a> {
+    curve: &'a mut typst::visualize::Curve,
+    ox: f64,
+    oy: f64,
+    s: f64,
+    u0: f64,
+    v0: f64,
+    cos: f64,
+    sin: f64,
+    last: (f64, f64),
+    start: (f64, f64),
+}
+
+impl CurvePen<'_> {
+    #[inline]
+    fn p(&self, x: f64, y: f64) -> typst::layout::Point {
+        let u = self.u0 + x * self.s;
+        let v = self.v0 - y * self.s;
+        let px = self.ox + u * self.cos - v * self.sin;
+        let py = self.oy + u * self.sin + v * self.cos;
+        typst::layout::Point::new(typst::layout::Abs::pt(px), typst::layout::Abs::pt(py))
+    }
+}
+
+impl ttf_parser::OutlineBuilder for CurvePen<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (x, y) = (x as f64, y as f64);
+        let p = self.p(x, y);
+        self.curve.move_(p);
+        self.last = (x, y);
+        self.start = (x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (x, y) = (x as f64, y as f64);
+        let p = self.p(x, y);
+        self.curve.line(p);
+        self.last = (x, y);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last;
+        let (x1, y1, x, y) = (x1 as f64, y1 as f64, x as f64, y as f64);
+        let c1 = self.p(x0 + (2.0 / 3.0) * (x1 - x0), y0 + (2.0 / 3.0) * (y1 - y0));
+        let c2 = self.p(x + (2.0 / 3.0) * (x1 - x), y + (2.0 / 3.0) * (y1 - y));
+        let p = self.p(x, y);
+        self.curve.cubic(c1, c2, p);
+        self.last = (x, y);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let c1 = self.p(x1 as f64, y1 as f64);
+        let c2 = self.p(x2 as f64, y2 as f64);
+        let p = self.p(x as f64, y as f64);
+        self.curve.cubic(c1, c2, p);
+        self.last = (x as f64, y as f64);
+    }
+    fn close(&mut self) {
+        self.curve.close();
+        self.last = self.start;
+    }
+}
+
 /// An SVG with everything inside its root wrapped in a group carrying `attrs`
 /// (`opacity="0.5"`, `fill="#333"`).
 pub fn svg_group(svg: &str, attrs: &str) -> String {
@@ -910,5 +1159,52 @@ mod tests {
     fn weights_from_words_and_numbers() {
         assert_eq!(weight_number(&serde_json::json!("semibold")), 600);
         assert_eq!(weight_number(&serde_json::json!(350)), 350);
+    }
+
+    #[test]
+    fn scaled_clip_curve_maps_viewbox_and_elevates_quadratics() {
+        use typst::visualize::CurveItem;
+        let curve = scaled_clip_curve(
+            "M 10 20 Q 60 20 60 70 L 10 70 Z",
+            Some([10.0, 20.0, 50.0, 50.0]),
+            100.0,
+            200.0,
+        )
+        .expect("scaled curve");
+        assert!(matches!(curve.0[0], CurveItem::Move(p) if (p.x.to_pt()).abs() < 1e-6 && (p.y.to_pt()).abs() < 1e-6));
+        assert!(matches!(curve.0[1], CurveItem::Cubic(_, _, p) if (p.x.to_pt() - 100.0).abs() < 1e-6 && (p.y.to_pt() - 200.0).abs() < 1e-6));
+        assert!(matches!(curve.0[2], CurveItem::Line(p) if (p.x.to_pt()).abs() < 1e-6 && (p.y.to_pt() - 200.0).abs() < 1e-6));
+        assert!(matches!(curve.0[3], CurveItem::Close));
+    }
+
+    #[cfg(feature = "embedded-fonts")]
+    #[test]
+    fn text_clip_curve_outlines_multiline_text_with_valign() {
+        let fonts = Fonts::from_data(std::iter::empty());
+        let font = fonts.select("Libertinus Serif", 400, false).expect("embedded font");
+        let spec = LetterSpec {
+            text: "HI\nLO",
+            font: &font,
+            size_pt: 24.0,
+            tracking_pt: 1.0,
+            features: &[],
+            fill: "#000",
+            stroke: None,
+            line_height: 1.2,
+            align: 0.5,
+            width_pt: Some(120.0),
+            variations: vec![],
+            path: None,
+            start_pt: None,
+        };
+        let top = text_clip_curve(&spec, 0.0, Some(200.0)).expect("top text clip");
+        let bot = text_clip_curve(&spec, 1.0, Some(200.0)).expect("bottom text clip");
+        assert!(!top.0.is_empty());
+        assert_eq!(top.0.len(), bot.0.len());
+        let first_y = |c: &typst::visualize::Curve| match c.0[0] {
+            typst::visualize::CurveItem::Move(p) => p.y.to_pt(),
+            _ => panic!("expected Move"),
+        };
+        assert!(first_y(&bot) > first_y(&top) + 100.0);
     }
 }

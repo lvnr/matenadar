@@ -30,7 +30,7 @@
 //!   content}`, `set_fields` `{id, fields, style}`, `break_before` `{id,
 //!   to}`, `hide_on_page` `{id, hide}`, `nudge` `{id, lines}`; then `undo`,
 //!   `redo`.
-//! - Results: `diagnostics`, `check` `{safe, gutter, min_ppi, ink}`, `patch`,
+//! - Results: `diagnostics`, `check` `{safe, gutter, safe_insets, min_ppi, ink, check_overlaps}`, `patch`,
 //!   `rebase`; `epub` `{layout, dpi, embed_fonts, live_text, identifier,
 //!   cover, modified}` (bytes; `cover` is a file given with `mt_file`, and
 //!   `modified` the time, which WebAssembly can't read).
@@ -422,24 +422,41 @@ fn epub(session: &Session, fonts: Arc<Fonts>, p: &Value) -> Result<Vec<u8>> {
     matenadar_epub::build_from(session, &paths, fonts, &opts)
 }
 
-/// Check settings: `{"safe": "0.25in", "gutter": "0.5in", "min_ppi": 300, "ink": "black"}`.
+/// Check settings: `{"safe": "0.25in", "gutter": "0.5in", "safe_insets": {"top": "24pt", "right": "18pt", "bottom": "48pt", "left": "18pt"}, "min_ppi": 300, "ink": "black", "check_overlaps": true}`.
 fn check_options(p: &Value) -> Result<CheckOptions> {
     let mut o = CheckOptions::default();
-    let len = |k: &str| -> Result<Option<f64>> {
-        match p.get(k) {
+    let parse_len = |v: Option<&Value>| -> Result<Option<f64>> {
+        match v {
             Some(Value::Number(n)) => Ok(n.as_f64()),
             Some(Value::String(s)) => Ok(Some(matenadar_model::Length::parse(s)?.resolve(11.0, 0.0))),
-            _ => Ok(None),
+            Some(Value::Null) | None => Ok(None),
+            Some(other) => Err(format!("expected a length string or number, got {other}")),
         }
     };
-    if let Some(v) = len("safe")? {
+    if let Some(v) = parse_len(p.get("safe"))? {
         o.safe_pt = v;
     }
-    o.gutter_pt = len("gutter")?;
+    o.gutter_pt = parse_len(p.get("gutter"))?;
+    if let Some(val) = p.get("safe_insets")
+        && !val.is_null()
+    {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "safe_insets must be an object with optional top/right/bottom/left".to_string())?;
+        o.safe_insets = Some(matenadar_typst::session::Sides {
+            top: parse_len(obj.get("top"))?.unwrap_or(0.0),
+            right: parse_len(obj.get("right"))?.unwrap_or(0.0),
+            bottom: parse_len(obj.get("bottom"))?.unwrap_or(0.0),
+            left: parse_len(obj.get("left"))?.unwrap_or(0.0),
+        });
+    }
     if let Some(ppi) = p.get("min_ppi").and_then(Value::as_f64) {
         o.min_ppi = ppi;
     }
     o.black_ink = p.get("ink").and_then(Value::as_str) == Some("black");
+    if let Some(v) = p.get("check_overlaps").and_then(Value::as_bool) {
+        o.check_overlaps = v;
+    }
     Ok(o)
 }
 

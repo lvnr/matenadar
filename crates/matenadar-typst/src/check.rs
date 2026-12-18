@@ -10,7 +10,7 @@ use typst::foundations::Label;
 use typst::introspection::Introspector;
 use typst::utils::PicoStr;
 
-use crate::inspect::{Item, Kind, items_on_opts};
+use crate::inspect::{Item, Kind, Rect, items_on_opts};
 use crate::session::Session;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -24,7 +24,7 @@ pub enum Severity {
 #[derive(Clone, Debug, Serialize)]
 pub struct Issue {
     pub severity: Severity,
-    /// A stable code: `overflow`, `text-in-margin`, `low-resolution`,
+    /// A stable code: `overflow`, `text-in-margin`, `overlap`, `low-resolution`,
     /// `color-in-black-ink`, `missing-glyph`, `fallback-font`, `widow`,
     /// `orphan`, `missing-file`, `compiler`.
     pub code: &'static str,
@@ -41,16 +41,22 @@ pub struct CheckOptions {
     pub safe_pt: f64,
     /// The spine-side inside margin; `None` scales by page count via [`spine_gutter`].
     pub gutter_pt: Option<f64>,
+    /// Explicit asymmetric safe-area insets `(top, right, bottom, left)` in points.
+    /// When set, overrides `safe_pt` and `gutter_pt` (ideal for covers, posters, slides,
+    /// postcards, and social/Reels UI safe zones).
+    pub safe_insets: Option<crate::session::Sides>,
     /// Raster images must reach this resolution at their printed size.
     pub min_ppi: f64,
     /// Hold the pages to a black-ink interior even when the document doesn't
     /// say it is one (`print.ink`).
     pub black_ink: bool,
+    /// Flag bounding-box overlaps between distinct non-decorative placed text elements (default false).
+    pub check_overlaps: bool,
 }
 
 impl Default for CheckOptions {
     fn default() -> Self {
-        Self { safe_pt: 18.0, gutter_pt: None, min_ppi: 300.0, black_ink: false }
+        Self { safe_pt: 18.0, gutter_pt: None, safe_insets: None, min_ppi: 300.0, black_ink: false, check_overlaps: false }
     }
 }
 
@@ -58,7 +64,14 @@ impl CheckOptions {
     /// Print-on-demand preset matching Amazon KDP's safe area (0.25 in),
     /// page-count-scaled inside gutter, and 300 PPI image minimum.
     pub fn kdp(pages: usize) -> Self {
-        Self { safe_pt: 18.0, gutter_pt: Some(spine_gutter(pages)), min_ppi: 300.0, black_ink: false }
+        Self {
+            safe_pt: 18.0,
+            gutter_pt: Some(spine_gutter(pages)),
+            safe_insets: None,
+            min_ppi: 300.0,
+            black_ink: false,
+            check_overlaps: false,
+        }
     }
 }
 
@@ -148,6 +161,7 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
     design_families.extend(resolved);
     let mut fallback: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut margin_hits: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    let mut text_boxes: BTreeMap<usize, BTreeMap<String, Rect>> = BTreeMap::new();
     // Lines per paragraph per page, for widows and orphans.
     let mut lines: BTreeMap<String, BTreeMap<usize, BTreeSet<i64>>> = BTreeMap::new();
 
@@ -170,13 +184,29 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
                 if !decorative && !text.trim().is_empty() {
                     let page = &pages[item.page - 1];
                     let (w, h) = (page.frame.width().to_pt(), page.frame.height().to_pt());
-                    let recto = item.page % 2 == 1;
-                    let (left_min, right_min) = if recto { (gutter, opts.safe_pt) } else { (opts.safe_pt, gutter) };
                     let r = item.rect;
-                    if r.x0 < left_min - 0.5 || r.x1 > w - right_min + 0.5 || r.y0 < opts.safe_pt - 0.5 || r.y1 > h - opts.safe_pt + 0.5 {
+                    let outside = if let Some(ins) = opts.safe_insets {
+                        r.x0 < ins.left - 0.5 || r.x1 > w - ins.right + 0.5 || r.y0 < ins.top - 0.5 || r.y1 > h - ins.bottom + 0.5
+                    } else {
+                        let recto = item.page % 2 == 1;
+                        let (left_min, right_min) = if recto { (gutter, opts.safe_pt) } else { (opts.safe_pt, gutter) };
+                        r.x0 < left_min - 0.5 || r.x1 > w - right_min + 0.5 || r.y0 < opts.safe_pt - 0.5 || r.y1 > h - opts.safe_pt + 0.5
+                    };
+                    if outside {
                         // The element to move, or else the block that ran into the margin.
                         let id = item.element.as_ref().or(item.node.as_ref()).map(|n| n.0.clone()).unwrap_or_default();
                         *margin_hits.entry((item.page, id)).or_default() += 1;
+                    }
+                    if opts.check_overlaps
+                        && let Some((el_id, _)) = &item.element
+                        && !el_id.is_empty()
+                    {
+                        text_boxes
+                            .entry(item.page)
+                            .or_default()
+                            .entry(el_id.clone())
+                            .and_modify(|existing| *existing = existing.join(r))
+                            .or_insert(r);
                     }
                 }
                 if let Some((id, "p")) = &item.node {
@@ -199,17 +229,46 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
         }
     }
     for ((page, id), n) in margin_hits {
+        let message = if let Some(ins) = opts.safe_insets {
+            format!(
+                "{n} runs of live text sit outside the safe zone (top {:.1} pt, right {:.1} pt, bottom {:.1} pt, left {:.1} pt); mark art as decorative or move it",
+                ins.top, ins.right, ins.bottom, ins.left
+            )
+        } else {
+            format!(
+                "{n} runs of live text sit closer than KDP allows to the trim ({:.3} in outside, {:.3} in at the spine); mark art as decorative or move it",
+                opts.safe_pt / 72.0,
+                gutter / 72.0
+            )
+        };
         out.push(Issue {
             severity: Severity::Error,
             code: "text-in-margin",
             page: Some(page),
             node: (!id.is_empty()).then(|| id.clone()),
-            message: format!(
-                "{n} runs of live text sit closer than KDP allows to the trim ({:.3} in outside, {:.3} in at the spine); mark art as decorative or move it",
-                opts.safe_pt / 72.0,
-                gutter / 72.0
-            ),
+            message,
         });
+    }
+    if opts.check_overlaps {
+        for (page, boxes) in text_boxes {
+            let entries: Vec<(&String, &Rect)> = boxes.iter().collect();
+            for i in 0..entries.len() {
+                let (a_id, a) = entries[i];
+                for &(b_id, b) in &entries[i + 1..] {
+                    let iw = a.x1.min(b.x1) - a.x0.max(b.x0);
+                    let ih = a.y1.min(b.y1) - a.y0.max(b.y0);
+                    if iw > 1.0 && ih > 1.0 {
+                        out.push(Issue {
+                            severity: Severity::Warning,
+                            code: "overlap",
+                            page: Some(page),
+                            node: Some(b_id.clone()),
+                            message: format!("text elements \"{a_id}\" and \"{b_id}\" overlap"),
+                        });
+                    }
+                }
+            }
+        }
     }
     for (family, pages) in fallback {
         out.push(Issue {
@@ -284,18 +343,34 @@ fn colour_issues(s: &Session, all: &[Item]) -> Vec<Issue> {
         .collect()
 }
 
-/// A paint's colour as `#rrggbb` when it is not a grey (a gradient's first
-/// coloured stop).
+/// A paint's colour as `#rrggbb` (or `"spot color <name>"`) when it is not
+/// a grey or non-printing spot plate (a gradient's first coloured stop).
 fn colour_of(p: &typst::visualize::Paint) -> Option<String> {
-    use typst::visualize::Paint;
-    let hex = |c: &typst::visualize::Color| {
-        let rgb = c.to_rgb();
-        crate::tone::is_chromatic(rgb.red, rgb.green, rgb.blue)
-            .then(|| format!("#{:02x}{:02x}{:02x}", (rgb.red * 255.0).round() as u8, (rgb.green * 255.0).round() as u8, (rgb.blue * 255.0).round() as u8))
+    use typst::visualize::{Color, Paint, SpotColorantName};
+    let check_color = |c: &Color| match c {
+        Color::Spot(sp) => match &sp.colorant.name {
+            None => None,
+            Some(SpotColorantName::All) => {
+                let rgb = sp.fallback().to_rgb();
+                crate::tone::is_chromatic(rgb.red, rgb.green, rgb.blue).then(|| "spot color all".to_string())
+            }
+            Some(SpotColorantName::Custom(name)) => Some(format!("spot color {name}")),
+        },
+        Color::Process(pc) => {
+            let rgb = pc.to_rgb();
+            crate::tone::is_chromatic(rgb.red, rgb.green, rgb.blue).then(|| {
+                format!(
+                    "#{:02x}{:02x}{:02x}",
+                    (rgb.red * 255.0).round() as u8,
+                    (rgb.green * 255.0).round() as u8,
+                    (rgb.blue * 255.0).round() as u8
+                )
+            })
+        }
     };
     match p {
-        Paint::Solid(c) => hex(c),
-        Paint::Gradient(g) => g.stops_ref().iter().find_map(|(c, _)| hex(c)),
+        Paint::Solid(c) => check_color(c),
+        Paint::Gradient(g) => g.stops_ref().iter().find_map(|(c, _)| check_color(c)),
         Paint::Tiling(_) => None,
     }
 }

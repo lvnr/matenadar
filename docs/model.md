@@ -46,7 +46,11 @@ layout program from it on every build and never stores that program.
   `"3mm"`, `"1.2cm"`, `"16px"` (0.75 pt), `"10tpt"` (TeX points, 1/72.27 in),
   `"1.5em"` (relative to the text size) or `"50%"` (of the containing box).
 - **Colours.** `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` (with alpha), a name from
-  `design.colors`, `"cmyk(0%, 20%, 40%, 90%)"`, `"luma(40%)"`, or `"none"`.
+  `design.colors` or `design.spots`, `"cmyk(0%, 20%, 40%, 90%)"`, `"luma(40%)"`,
+  `"spot(FOIL_GOLD, cmyk(0%, 22%, 75%, 10%))"` (inline named PDF `/Separation`
+  spot colour, or `"spot(none, #ff00ff)"` for a non-printing dieline/varnish
+  plate that still previews in PNG/SVG), or `"none"`. Any spot colour name or
+  `spot(...)` may carry a tint suffix such as `"gold-foil@65%"`.
 - **Coordinates.** Placed elements are measured from the top-left corner of the
   page's **trim**: x to the right, y down. The bleed lies at negative
   coordinates and beyond the trim's width and height. A master's `bleed` is on
@@ -67,6 +71,7 @@ layout program from it on every build and never stores that program.
 ### Colours and font stacks
 
 - `colors` maps names to colours.
+- `spots` maps names to print spot colorants: `{"name": "FOIL_GOLD", "fallback": "cmyk(0%, 22%, 75%, 10%)"}` (emitting a genuine PDF `/Separation` colour space; set `"name": null` for a non-printing `/Separation /None` dieline or varnish plate that renders with `fallback` in PNG/SVG previews). Reference a spot anywhere a colour is accepted, with optional `@tint%` (e.g. `"gold-foil@50%"`).
 - `fonts` maps names to a family or a list of families, such as `"serif":
   ["IBM Plex Serif", "Noto Serif"]`. A style's `font` may name a stack. Later
   families supply glyphs the first one lacks. A family may be named as font
@@ -326,12 +331,15 @@ Every element takes:
 | `anchor` | which point of the element `x`/`y` place: `top-left` (default), `top`, `top-right`, `left`, `center`, `right`, `bottom-left`, `bottom`, `bottom-right`. Text frames also take `baseline-left`, `baseline` and `baseline-right`, which place the first line's baseline (as TikZ does). |
 | `rotate` | degrees clockwise, about the centre or `origin` |
 | `origin` | the point `rotate` turns about, which stays put: an anchor word (`top-left`…) or `[x, y]` from the element's corner |
-| `opacity` | 0–1, for everything in the element: text, fills, strokes, drawings and photographs. Printers prefer `tint` on drawings. |
+| `opacity` | 0–1, for everything in the element: text, fills, strokes, gradients, drawings and photographs. Multi-child or filled groups automatically isolate transparency so overlapping children never double-darken at seams. Printers prefer `tint` on drawings. |
+| `blend` | PDF/CSS blend mode (`normal`, `multiply`, `screen`, `overlay`, `darken`, `lighten`, `color-dodge`, `color-burn`, `hard-light`, `soft-light`, `difference`, `exclusion`, `hue`, `saturation`, `color`, `luminosity`), rendered consistently across PNG/RGBA, SVG (`mix-blend-mode`) and PDF (native `/BM`). |
+| `isolate` | bool; isolates a group's blending and transparency into its own compositing buffer (`isolation: isolate` in SVG, isolated Form XObject in PDF). |
+| `backdrop_blur` | length (e.g. `"16pt"`); frosted-glass blur of everything painted behind the element, clipped to its `radius`, shape, or `clip` curve while keeping text and borders crisp vectors on top across PNG, SVG (`backdrop-filter`) and PDF. |
 | `stroke_align` | where a stroke lies on the edge: `center` (default), `inside` (as CSS borders and most design tools draw it), `outside` |
 | `skew` | degrees of horizontal slant |
 | `when` | conditions, all of which must hold: `recto`, `verso`, `first`, `blank`, and their `not-` forms (`not-first`, `not-blank`) |
 | `decorative` | art, not reading text. Its text is drawn as glyph outlines in the PDF, so display type may run into the margins and bleed without KDP's previewer (or any reader) seeing text there, and margin checks skip it. The layout report still lists it. |
-| `shadow` | a hard shadow: `{"dx": 3, "dy": 3, "color": "#0004"}` (needs `w` and `h`, except on text frames) |
+| `shadow` | drop shadow: `{"dx": 0, "dy": 10, "blur": 20, "spread": 0, "color": "#0006"}`. Omit `blur` (or set `0`) for a crisp vector shadow; positive `blur` lazily rasterizes a smooth Gaussian shadow (knocked out beneath translucent or frosted-glass shapes). Needs `w` and `h` (except hard shadows on text frames). |
 
 The types:
 
@@ -368,7 +376,12 @@ The types:
   - `crop: {"x", "y", "w", "h"}` shows only that part of the picture (fractions
     of its width and height from its top-left corner; `x` and `y` default to
     0, `w` and `h` to 1), which `fit` and `focus` then treat as the whole.
-  - Also: `radius`, `stroke`, `flip` (`x`, `y`, `both`), `clip` (a shape).
+  - Also: `radius`, `stroke`, `flip` (`x`, `y`, `both`), `clip` (a shape or text mask).
+  - `mask`: a lazy raster alpha mask fused at render/export time:
+    - `feather` (length or `%`) + optional `shape` (`"rect"` default or `"ellipse"`) for soft feathered edges and vignettes;
+    - `gradient` (linear or radial fill gradient whose stop alpha or luma drives opacity);
+    - `src` (external mask image path) + optional `mode` (`"luminance"` default or `"alpha"`);
+    - `invert` (bool) flips the mask opacity (`1 - a`).
   - `alt`: what the picture shows, for readers who can't see it (ebooks).
   - `filter`: changes a raster picture's tones before it is placed (an SVG
     keeps its own): `{"gray": true, "contrast": 3, "black": 0.02, "white":
@@ -381,10 +394,13 @@ The types:
 
     Photographs stay JPEG; other pictures become PNG. The result is cached,
     so editing around a filtered picture costs nothing more.
-- **`rect`**, **`ellipse`**: `w`, `h`, `fill`, `stroke`, `radius` (rect only).
+- **`rect`**, **`ellipse`**: `w`, `h`, `fill`, `stroke`, `radius` (rect only), `clip`.
 - **`line`**: `x1`, `y1`, `x2`, `y2`, `stroke`.
 - **`path`**: `d` (SVG path data) in a `w` × `h` box, whose coordinates are
-  points unless `viewbox` (`[x, y, w, h]`) is given. Also `fill` and `stroke`.
+  points unless `viewbox` (`[x, y, w, h]`) is given. Takes `fill` (solid colour
+  or linear/radial gradient), `stroke`, `fill_rule` (`"nonzero"` default or
+  `"evenodd"`), and optional `image` (asset path) with `fit` and `focus` to
+  clip a photograph inside the vector path with `stroke` drawn cleanly on top.
 - **`svg`**: a drawing from `src`, or inline `markup`; `fit`; `viewbox`
   (`[x, y, w, h]`, to show part of the drawing); `tint: {"color", "amount"}`
   mixes every colour in it towards one (a print-safe fade, or a duotone).
@@ -393,11 +409,12 @@ The types:
   - `scale` (1 = actual size), `clip` (see below), `fill`, `stroke`,
     `radius`.
 - **`use`**: an instance of a component: `component`, `props`.
-- **Clipping.** Text frames, images and groups take `clip`: `true` cuts
-  what they hold to their box (a group needs `w` and `h`), `"ellipse"` to
-  the ellipse in that box, and SVG path data (`"M 0 72 L 36 0 L 72 72 Z"`,
-  in points from the element's corner) to any outline. For round portraits,
-  type in a circle, torn and die-cut edges.
+- **Clipping.** Text frames, images, groups, rects and ellipses take `clip`:
+  - `true` cuts what they hold to their box (a group needs `w` and `h`);
+  - `"ellipse"` cuts to the ellipse in that box;
+  - SVG path data (`"M 0 72 L 36 0 L 72 72 Z"`, in points from the element's corner);
+  - `{"type": "path", "d": "…", "viewbox": [0, 0, 100, 100]}` scales any SVG path to the element's `w` × `h`;
+  - `{"type": "text", "text": "SOLSTICE", "font": "display", "size": 140, "align": "center", "valign": "middle"}` shapes display typography as an infinite-DPI vector clip mask (photo or gradient inside crisp glyph outlines).
 - **`qr`**: `data`, `w` (the code's size), `color`, `background`, `quiet`
   (modules), `ecc` (`L`, `M`, `Q`, `H`). Drawn as one vector shape.
 - **`lettering`**: display text drawn as vector outlines, not live text. Use it
@@ -553,7 +570,8 @@ changed manuscript still lands where it was made. Prefer ids to `index` and
 `matenadar check` runs print-readiness and typographic preflight (with an optional `--preset kdp` preset for Amazon KDP defaults) and reports:
 
 - `overflow`: a frame's text doesn't fit.
-- `text-in-margin`: live text closer to the trim than `--safe` (default 0.25 in) or closer to the spine than `--gutter` (defaults to a page-count-scaled spine margin).
+- `text-in-margin`: live text closer to the trim than `--safe` (default 0.25 in), closer to the spine than `--gutter` (defaults to a page-count-scaled spine margin), or outside asymmetric `--safe-insets T,R,B,L` (`safe_insets` in the API, ideal for covers, slides, posters, and social/Reels UI safe zones).
+- `overlap`: when `--check-overlaps` (`check_overlaps: true`) is enabled, distinct non-decorative placed text elements whose bounding boxes intersect.
 - `low-resolution`: a raster image under `--min-ppi` (default 300 ppi) at its printed size.
 - `color-in-black-ink`: on a black-ink interior (`print.ink`, or `--ink
   black`), a picture with colour in it (more than a few clearly coloured

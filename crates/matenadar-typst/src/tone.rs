@@ -89,6 +89,261 @@ pub fn apply_image(img: &DynamicImage, f: Option<&Filter>, opacity: f64) -> Dyna
     }
 }
 
+/// A resolved linear or radial gradient used as a soft alpha mask on a raster image.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResolvedMaskGradient {
+    Linear { angle_deg: f64, stops: Vec<([u8; 4], f64)> },
+    Radial { center: (f64, f64), radius: f64, stops: Vec<([u8; 4], f64)> },
+}
+
+/// A resolved soft/alpha image mask applied lazily at render or PDF export time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedImageMask {
+    /// Feather distance as fraction of image width / height (0.0 = none).
+    pub feather_x: f64,
+    pub feather_y: f64,
+    pub shape_ellipse: bool,
+    pub gradient: Option<ResolvedMaskGradient>,
+    pub mask_src: Option<String>,
+    pub mask_version: u128,
+    /// `false` = luminance (white opaque, black transparent); `true` = alpha channel.
+    pub mask_alpha_mode: bool,
+    pub invert: bool,
+}
+
+impl ResolvedImageMask {
+    pub fn is_empty(&self) -> bool {
+        self.feather_x <= 0.0
+            && self.feather_y <= 0.0
+            && self.gradient.is_none()
+            && self.mask_src.is_none()
+    }
+}
+
+enum PreparedGradient {
+    Linear { dx: f64, dy: f64, inv_span: f64, stops: Vec<(f64, f64)> },
+    Radial { cx: f64, cy: f64, inv_radius: f64, stops: Vec<(f64, f64)> },
+}
+
+impl PreparedGradient {
+    fn from_resolved(g: &ResolvedMaskGradient) -> Self {
+        let prep_stops = |stops: &[([u8; 4], f64)]| -> Vec<(f64, f64)> {
+            let use_alpha = stops.iter().any(|(c, _)| c[3] < 255);
+            let mut out: Vec<(f64, f64)> = stops
+                .iter()
+                .map(|(c, pos)| {
+                    let val = if use_alpha {
+                        c[3] as f64 / 255.0
+                    } else {
+                        (0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64)
+                            / 255.0
+                    };
+                    (*pos, val.clamp(0.0, 1.0))
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out
+        };
+        match g {
+            ResolvedMaskGradient::Linear { angle_deg, stops } => {
+                let rad = angle_deg.to_radians();
+                let (dy, dx) = rad.sin_cos();
+                let span = (dx.abs() + dy.abs()).max(1e-9);
+                PreparedGradient::Linear {
+                    dx,
+                    dy,
+                    inv_span: 1.0 / span,
+                    stops: prep_stops(stops),
+                }
+            }
+            ResolvedMaskGradient::Radial { center, radius, stops } => PreparedGradient::Radial {
+                cx: center.0,
+                cy: center.1,
+                inv_radius: 1.0 / radius.max(1e-6),
+                stops: prep_stops(stops),
+            },
+        }
+    }
+
+    #[inline]
+    fn eval(&self, u: f64, v: f64) -> f64 {
+        let (t, stops) = match self {
+            PreparedGradient::Linear { dx, dy, inv_span, stops } => {
+                let proj = (u - 0.5) * *dx + (v - 0.5) * *dy;
+                ((proj * *inv_span + 0.5).clamp(0.0, 1.0), stops)
+            }
+            PreparedGradient::Radial { cx, cy, inv_radius, stops } => {
+                let d = (u - *cx).hypot(v - *cy);
+                ((d * *inv_radius).clamp(0.0, 1.0), stops)
+            }
+        };
+        if stops.is_empty() {
+            return 1.0;
+        }
+        if t <= stops[0].0 {
+            return stops[0].1;
+        }
+        let last = stops[stops.len() - 1];
+        if t >= last.0 {
+            return last.1;
+        }
+        for pair in stops.windows(2) {
+            let (p0, v0) = pair[0];
+            let (p1, v1) = pair[1];
+            if t <= p1 {
+                let span = p1 - p0;
+                if span <= 1e-9 {
+                    return v1;
+                }
+                let f = (t - p0) / span;
+                return v0 + (v1 - v0) * f;
+            }
+        }
+        last.1
+    }
+}
+
+enum PreparedMaskImage {
+    Alpha(image::RgbaImage),
+    Luma(image::GrayImage),
+}
+
+impl PreparedMaskImage {
+    fn decode(bytes: &[u8], alpha_mode: bool) -> Option<Self> {
+        let img = image::load_from_memory(bytes).ok()?;
+        if img.width() == 0 || img.height() == 0 {
+            return None;
+        }
+        if alpha_mode {
+            Some(PreparedMaskImage::Alpha(img.to_rgba8()))
+        } else {
+            Some(PreparedMaskImage::Luma(img.to_luma8()))
+        }
+    }
+
+    #[inline]
+    fn sample(&self, u: f64, v: f64) -> f64 {
+        let (mw, mh, raw, stride, ch) = match self {
+            PreparedMaskImage::Alpha(img) => {
+                (img.width() as usize, img.height() as usize, img.as_raw(), 4usize, 3usize)
+            }
+            PreparedMaskImage::Luma(img) => {
+                (img.width() as usize, img.height() as usize, img.as_raw(), 1usize, 0usize)
+            }
+        };
+        let fx = (u * (mw - 1) as f64).clamp(0.0, (mw - 1) as f64);
+        let fy = (v * (mh - 1) as f64).clamp(0.0, (mh - 1) as f64);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(mw - 1);
+        let y1 = (y0 + 1).min(mh - 1);
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let at = |x: usize, y: usize| raw[(y * mw + x) * stride + ch] as f64;
+        let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+        let bot = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+        (top + (bot - top) * ty) / 255.0
+    }
+}
+
+#[inline]
+fn smoothstep(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Applies an optional filter, optional opacity scaling (`< 1.0`), and optional
+/// soft/alpha image mask (edge feathering, linear/radial gradient, external mask
+/// image, and invert) to a decoded image.
+pub fn apply_image_full(
+    img: &DynamicImage,
+    f: Option<&Filter>,
+    opacity: f64,
+    mask: Option<&ResolvedImageMask>,
+    mask_bytes: Option<&[u8]>,
+) -> DynamicImage {
+    let base = apply_image(img, f, opacity);
+    let Some(m) = mask.filter(|m| !m.is_empty()) else {
+        return base;
+    };
+    let (w, h) = base.dimensions();
+    if w == 0 || h == 0 {
+        return base;
+    }
+
+    let has_feather = m.feather_x > 0.0 || m.feather_y > 0.0;
+    let ellipse_fw = (m.feather_x.max(m.feather_y) * 2.0).clamp(1e-6, 1.0);
+    let grad = m.gradient.as_ref().map(PreparedGradient::from_resolved);
+    let ext = if m.mask_src.is_some() {
+        mask_bytes.and_then(|b| PreparedMaskImage::decode(b, m.mask_alpha_mode))
+    } else {
+        None
+    };
+
+    let eval_mask = |u: f64, v: f64| -> f64 {
+        let mut mask_val = 1.0f64;
+        if has_feather {
+            if m.shape_ellipse {
+                let d = ((u - 0.5) / 0.5).hypot((v - 0.5) / 0.5);
+                let t = ((1.0 - d) / ellipse_fw).clamp(0.0, 1.0);
+                mask_val *= smoothstep(t);
+            } else {
+                let sx = if m.feather_x > 0.0 {
+                    smoothstep((u.min(1.0 - u) / m.feather_x).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
+                let sy = if m.feather_y > 0.0 {
+                    smoothstep((v.min(1.0 - v) / m.feather_y).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
+                mask_val *= sx * sy;
+            }
+        }
+        if let Some(g) = &grad {
+            mask_val *= g.eval(u, v);
+        }
+        if let Some(ext_img) = &ext {
+            mask_val *= ext_img.sample(u, v);
+        }
+        if m.invert {
+            mask_val = 1.0 - mask_val;
+        }
+        mask_val.clamp(0.0, 1.0)
+    };
+
+    let (w, h) = (w as usize, h as usize);
+    let inv_w = 1.0 / w as f64;
+    let inv_h = 1.0 / h as f64;
+    if !base.color().has_color() {
+        let mut la = base.to_luma_alpha8();
+        let raw = la.as_mut();
+        for y in 0..h {
+            let v = (y as f64 + 0.5) * inv_h;
+            let row = y * w * 2;
+            for x in 0..w {
+                let u = (x as f64 + 0.5) * inv_w;
+                let a = &mut raw[row + x * 2 + 1];
+                *a = (*a as f64 * eval_mask(u, v)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        DynamicImage::ImageLumaA8(la)
+    } else {
+        let mut rgba = base.to_rgba8();
+        let raw = rgba.as_mut();
+        for y in 0..h {
+            let v = (y as f64 + 0.5) * inv_h;
+            let row = y * w * 4;
+            for x in 0..w {
+                let u = (x as f64 + 0.5) * inv_w;
+                let a = &mut raw[row + x * 4 + 3];
+                *a = (*a as f64 * eval_mask(u, v)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        DynamicImage::ImageRgba8(rgba)
+    }
+}
+
 /// Encodes `img` to fast PNG bytes (CompressionType::Fast + Sub filter: 3–5× faster than default).
 pub fn encode_fast_png(img: &DynamicImage) -> Option<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -98,12 +353,20 @@ pub fn encode_fast_png(img: &DynamicImage) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The picture in `data` (PNG, JPEG, GIF or WebP) with `filter` and optional
-/// `opacity < 1.0` applied in a single pass.
-pub fn apply_with_opacity(data: &[u8], f: Option<&Filter>, opacity: f64) -> Option<(Vec<u8>, &'static str)> {
+/// The picture in `data` (PNG, JPEG, GIF or WebP) with `filter`, optional
+/// `opacity < 1.0`, and optional soft/alpha `mask` applied in a single pass.
+/// Stays JPEG when the source is an opaque JPEG and no alpha/mask is introduced;
+/// otherwise encodes to fast PNG.
+pub fn apply_with_mask(
+    data: &[u8],
+    f: Option<&Filter>,
+    opacity: f64,
+    mask: Option<&ResolvedImageMask>,
+    mask_bytes: Option<&[u8]>,
+) -> Option<(Vec<u8>, &'static str)> {
     let format = image::guess_format(data).ok()?;
     let img = image::load_from_memory(data).ok()?;
-    let out = apply_image(&img, f, opacity);
+    let out = apply_image_full(&img, f, opacity, mask, mask_bytes);
     let alpha = out.color().has_alpha();
     if format == image::ImageFormat::Jpeg && !alpha {
         let mut bytes = Vec::new();
@@ -113,6 +376,12 @@ pub fn apply_with_opacity(data: &[u8], f: Option<&Filter>, opacity: f64) -> Opti
     } else {
         Some((encode_fast_png(&out)?, "png"))
     }
+}
+
+/// The picture in `data` (PNG, JPEG, GIF or WebP) with `filter` and optional
+/// `opacity < 1.0` applied in a single pass.
+pub fn apply_with_opacity(data: &[u8], f: Option<&Filter>, opacity: f64) -> Option<(Vec<u8>, &'static str)> {
+    apply_with_mask(data, f, opacity, None, None)
 }
 
 /// The picture in `data` (PNG, JPEG, GIF or WebP) with the filter applied:
@@ -271,5 +540,131 @@ mod tests {
         // Rec. 709: the red half is darker than the blue one.
         let g = back.to_luma8();
         assert!(g.get_pixel(5, 5).0[0] < g.get_pixel(30, 5).0[0]);
+    }
+
+    fn solid_rgb(w: u32, h: u32) -> DynamicImage {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([180, 120, 60]));
+        DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn feathered_rect_and_ellipse_masks_fade_smoothly_to_edges() {
+        let img = solid_rgb(100, 100);
+        let rect_mask = ResolvedImageMask {
+            feather_x: 0.25,
+            feather_y: 0.25,
+            shape_ellipse: false,
+            ..Default::default()
+        };
+        let out = apply_image_full(&img, None, 1.0, Some(&rect_mask), None).to_rgba8();
+        assert_eq!(out.get_pixel(50, 50).0[3], 255);
+        assert!(out.get_pixel(0, 50).0[3] < 10);
+        assert!(out.get_pixel(50, 0).0[3] < 10);
+        assert!(out.get_pixel(12, 50).0[3] > 100 && out.get_pixel(12, 50).0[3] < 155);
+
+        let ellipse_mask = ResolvedImageMask {
+            feather_x: 0.2,
+            feather_y: 0.2,
+            shape_ellipse: true,
+            ..Default::default()
+        };
+        let eout = apply_image_full(&img, None, 1.0, Some(&ellipse_mask), None).to_rgba8();
+        assert_eq!(eout.get_pixel(50, 50).0[3], 255);
+        assert_eq!(eout.get_pixel(0, 0).0[3], 0);
+        assert!(eout.get_pixel(2, 50).0[3] < 30);
+    }
+
+    #[test]
+    fn linear_and_radial_gradient_masks_support_alpha_and_luma_stops() {
+        let img = solid_rgb(100, 100);
+
+        // Linear 0 deg (left -> right) using alpha stops.
+        let lin_alpha = ResolvedImageMask {
+            gradient: Some(ResolvedMaskGradient::Linear {
+                angle_deg: 0.0,
+                stops: vec![([255, 255, 255, 255], 0.0), ([255, 255, 255, 0], 1.0)],
+            }),
+            ..Default::default()
+        };
+        let out = apply_image_full(&img, None, 1.0, Some(&lin_alpha), None).to_rgba8();
+        assert!(out.get_pixel(0, 50).0[3] > 250);
+        assert!((out.get_pixel(50, 50).0[3] as i32 - 127).abs() <= 2);
+        assert!(out.get_pixel(99, 50).0[3] < 5);
+
+        // Linear 90 deg (top -> bottom) using opaque luminance stops.
+        let lin_luma = ResolvedImageMask {
+            gradient: Some(ResolvedMaskGradient::Linear {
+                angle_deg: 90.0,
+                stops: vec![([0, 0, 0, 255], 0.0), ([255, 255, 255, 255], 1.0)],
+            }),
+            ..Default::default()
+        };
+        let lout = apply_image_full(&img, None, 1.0, Some(&lin_luma), None).to_rgba8();
+        assert!(lout.get_pixel(50, 0).0[3] < 5);
+        assert!(lout.get_pixel(50, 99).0[3] > 250);
+
+        // Radial gradient opaque at center, transparent at outer edge.
+        let radial = ResolvedImageMask {
+            gradient: Some(ResolvedMaskGradient::Radial {
+                center: (0.5, 0.5),
+                radius: 0.5,
+                stops: vec![([255, 255, 255, 255], 0.0), ([0, 0, 0, 255], 1.0)],
+            }),
+            ..Default::default()
+        };
+        let rout = apply_image_full(&img, None, 1.0, Some(&radial), None).to_rgba8();
+        assert!(rout.get_pixel(50, 50).0[3] > 245);
+        assert_eq!(rout.get_pixel(0, 0).0[3], 0);
+    }
+
+    #[test]
+    fn external_mask_image_and_invert() {
+        let img = solid_rgb(40, 20);
+        // 4x2 external mask: left half black/transparent, right half white/opaque.
+        let mut ext_luma = image::RgbImage::new(4, 2);
+        for (x, _, p) in ext_luma.enumerate_pixels_mut() {
+            p.0 = if x < 2 { [0, 0, 0] } else { [255, 255, 255] };
+        }
+        let ext_luma_png = encode_fast_png(&DynamicImage::ImageRgb8(ext_luma)).unwrap();
+
+        let mask = ResolvedImageMask {
+            mask_src: Some("mask.png".into()),
+            mask_alpha_mode: false,
+            invert: false,
+            ..Default::default()
+        };
+        let out = apply_image_full(&img, None, 1.0, Some(&mask), Some(&ext_luma_png)).to_rgba8();
+        assert!(out.get_pixel(2, 10).0[3] < 5);
+        assert!(out.get_pixel(37, 10).0[3] > 250);
+
+        // Invert swaps opaque and transparent sides.
+        let inv_mask = ResolvedImageMask { invert: true, ..mask };
+        let inv_out = apply_image_full(&img, None, 1.0, Some(&inv_mask), Some(&ext_luma_png)).to_rgba8();
+        assert!(inv_out.get_pixel(2, 10).0[3] > 250);
+        assert!(inv_out.get_pixel(37, 10).0[3] < 5);
+
+        // Alpha mode reads alpha channel of external RGBA mask.
+        let mut ext_alpha = image::RgbaImage::new(4, 2);
+        for (x, _, p) in ext_alpha.enumerate_pixels_mut() {
+            p.0 = [0, 0, 0, if x < 2 { 255 } else { 0 }];
+        }
+        let ext_alpha_png = encode_fast_png(&DynamicImage::ImageRgba8(ext_alpha)).unwrap();
+        let alpha_mask = ResolvedImageMask {
+            mask_src: Some("alpha.png".into()),
+            mask_alpha_mode: true,
+            ..Default::default()
+        };
+        let aout = apply_image_full(&img, None, 1.0, Some(&alpha_mask), Some(&ext_alpha_png)).to_rgba8();
+        assert!(aout.get_pixel(2, 10).0[3] > 250);
+        assert!(aout.get_pixel(37, 10).0[3] < 5);
+
+        // apply_with_mask turns an opaque JPEG into a PNG when a mask is present.
+        let mut jpg = Vec::new();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90);
+        img.write_with_encoder(enc).unwrap();
+        let (masked_bytes, ext) =
+            apply_with_mask(&jpg, None, 1.0, Some(&alpha_mask), Some(&ext_alpha_png)).unwrap();
+        assert_eq!(ext, "png");
+        assert!(image::load_from_memory(&masked_bytes).unwrap().color().has_alpha());
     }
 }

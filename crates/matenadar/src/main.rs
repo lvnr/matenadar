@@ -19,7 +19,8 @@ Usage:
                   [--pdf-standard STD] [--no-tagged] [--attach SPEC] [--max-ppi N]
   matenadar epub <doc.json> [-o out.epub] [--layout reflowable|fixed] [--dpi 200] [--embed-fonts] [--no-live-text]
                  [--cover image.jpg] [--identifier urn:isbn:…]
-  matenadar check <doc.json> [--preset kdp] [--safe 0.25in] [--gutter 0.375in] [--min-ppi 300] [--ink black]
+  matenadar check <doc.json> [--preset kdp] [--safe 0.25in] [--gutter 0.375in] [--safe-insets T,R,B,L]
+                  [--min-ppi 300] [--ink black] [--check-overlaps]
   matenadar validate <doc.json>
   matenadar layout <doc.json> [--pages 1-3]
   matenadar locate <doc.json> --page N --x PT --y PT
@@ -56,7 +57,7 @@ impl Args {
         let cmd = it.next().unwrap_or_else(|| "help".into());
         let mut pos = Vec::new();
         let mut opts = Vec::new();
-        let flags = ["--bleed", "--check", "--json", "--no-system-fonts", "--embed-fonts", "--no-live-text", "--used", "--no-tagged"];
+        let flags = ["--bleed", "--check", "--check-overlaps", "--json", "--no-system-fonts", "--embed-fonts", "--no-live-text", "--used", "--no-tagged"];
         let mut rest: Vec<String> = it.collect();
         rest.reverse();
         while let Some(a) = rest.pop() {
@@ -420,6 +421,21 @@ fn check_options(args: &Args) -> Result<CheckOptions> {
     if let Some(g) = args.get("--gutter") {
         o.gutter_pt = Some(matenadar_model::Length::parse(g).map_err(|e| anyhow!(e))?.resolve(11.0, 0.0));
     }
+    if let Some(spec) = args.get("--safe-insets") {
+        let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+        if parts.len() != 4 {
+            bail!("--safe-insets expects 4 comma-separated lengths (top,right,bottom,left), got \"{spec}\"");
+        }
+        let parse = |s: &str| -> Result<f64> {
+            Ok(matenadar_model::Length::parse(s).map_err(|e| anyhow!(e))?.resolve(11.0, 0.0))
+        };
+        o.safe_insets = Some(matenadar_typst::session::Sides {
+            top: parse(parts[0])?,
+            right: parse(parts[1])?,
+            bottom: parse(parts[2])?,
+            left: parse(parts[3])?,
+        });
+    }
     if let Some(p) = args.get("--min-ppi") {
         o.min_ppi = p.parse()?;
     }
@@ -427,6 +443,9 @@ fn check_options(args: &Args) -> Result<CheckOptions> {
         Some("black") => o.black_ink = true,
         Some("color") | None => {}
         Some(other) => bail!("--ink is black or color, not \"{other}\""),
+    }
+    if args.flag("--check-overlaps") {
+        o.check_overlaps = true;
     }
     Ok(o)
 }

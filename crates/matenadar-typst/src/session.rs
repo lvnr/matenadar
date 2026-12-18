@@ -554,7 +554,12 @@ impl Session {
         self.layout
             .pages()
             .iter()
-            .map(|p| format!("{:032x}", print_of(&p.frame, &self.generated.lazy_images, &self.files)))
+            .map(|p| {
+                format!(
+                    "{:032x}",
+                    print_of(&p.frame, &self.generated.lazy_images, &self.generated.lazy_shadows, &self.generated.effects, &self.files)
+                )
+            })
             .collect()
     }
 
@@ -604,13 +609,14 @@ impl Session {
             Some(crate::effects::apply(layout, &self.generated.effects))
         };
 
-        // Materialize lazy raster images (applying filter, opacity, max_ppi, and jpeg_quality
-        // in one parallel pass on native).
-        if !self.generated.lazy_images.is_empty() {
+        // Materialize lazy raster images and soft shadows (applying filter, mask,
+        // opacity, max_ppi, and jpeg_quality in one parallel pass on native).
+        if !self.generated.lazy_images.is_empty() || !self.generated.lazy_shadows.is_empty() {
             let base = export_layout.take().unwrap_or_else(|| self.layout.clone());
             export_layout = Some(crate::lazy_images::materialize_document_for_pdf(
                 base,
                 &self.generated.lazy_images,
+                &self.generated.lazy_shadows,
                 &self.files,
                 max_ppi,
                 opts.jpeg_quality,
@@ -621,6 +627,13 @@ impl Session {
         if (max_ppi.is_some() || opts.jpeg_quality.is_some()) && self.generated.lazy_images.is_empty() {
             let base = export_layout.take().unwrap_or_else(|| self.layout.clone());
             export_layout = Some(crate::resample::downsample_document_with_options(base, max_ppi, opts.jpeg_quality));
+        }
+
+        // Prepare blend modes, isolated group opacity, and backdrop blur for PDF export
+        // (zero-cost passthrough when no page uses compositing effects).
+        if !self.generated.effects.is_empty() {
+            let base = export_layout.take().unwrap_or_else(|| self.layout.clone());
+            export_layout = Some(crate::composite::prepare_document_for_pdf(base, &self.generated.effects, max_ppi));
         }
 
         let has_attachments = !opts.attachments.is_empty()
@@ -647,12 +660,21 @@ impl Session {
 
     fn materialized_page(&self, page: usize) -> Option<typst_layout::Page> {
         let p = self.layout.pages().get(page.checked_sub(1)?)?;
-        Some(crate::lazy_images::materialize_page(p, &self.generated.lazy_images, &self.files))
+        Some(crate::lazy_images::materialize_page(
+            p,
+            &self.generated.lazy_images,
+            &self.generated.lazy_shadows,
+            &self.files,
+        ))
     }
 
     pub fn svg(&self, page: usize, bleed: bool) -> Option<String> {
         let p = self.materialized_page(page)?;
-        Some(typst_svg::svg(&p, &typst_svg::SvgOptions { render_bleed: bleed, ..Default::default() }))
+        Some(crate::composite::svg_page(
+            &p,
+            &typst_svg::SvgOptions { render_bleed: bleed, ..Default::default() },
+            &self.generated.effects,
+        ))
     }
 
     /// A page as PNG at `dpi` dots per inch. Below 200 dpi the page is drawn
@@ -662,7 +684,7 @@ impl Session {
         let p = self.materialized_page(page)?;
         let factor = if dpi < 200.0 { 2.0 } else { 1.0 };
         let opts = typst_render::RenderOptions { pixel_per_pt: typst::utils::Scalar::new((dpi * factor / 72.0).into()), render_bleed: bleed };
-        let pixmap = typst_render::render(&p, &opts);
+        let pixmap = crate::composite::render_page(&p, &opts, &self.generated.effects);
         if factor == 1.0 { pixmap.encode_png().ok() } else { halve(&pixmap)?.encode_png().ok() }
     }
 }
@@ -673,7 +695,7 @@ impl Session {
     pub fn rgba(&self, page: usize, scale: f32, bleed: bool) -> Option<(u32, u32, Vec<u8>)> {
         let p = self.materialized_page(page)?;
         let opts = typst_render::RenderOptions { pixel_per_pt: typst::utils::Scalar::new(scale.into()), render_bleed: bleed };
-        let pixmap = typst_render::render(&p, &opts);
+        let pixmap = crate::composite::render_page(&p, &opts, &self.generated.effects);
         let (w, h) = (pixmap.width(), pixmap.height());
         let mut data = pixmap.take();
         for px in data.as_chunks_mut::<4>().0 {
@@ -696,7 +718,7 @@ impl Session {
             p.frame = without_text(&p.frame, drop);
         }
         let opts = typst_render::RenderOptions { pixel_per_pt: typst::utils::Scalar::new((dpi / 72.0).into()), render_bleed: false };
-        let pixmap = typst_render::render(&p, &opts);
+        let pixmap = crate::composite::render_page(&p, &opts, &self.generated.effects);
         let (w, h) = (pixmap.width(), pixmap.height());
         let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
         for px in pixmap.data().as_chunks::<4>().0 {
@@ -716,7 +738,7 @@ impl Session {
             pixel_per_pt: typst::utils::Scalar::new((dpi * factor / 72.0).into()),
             render_bleed: bleed,
         };
-        let rendered = typst_render::render(&p, &opts);
+        let rendered = crate::composite::render_page(&p, &opts, &self.generated.effects);
         let pixmap = if factor == 1.0 { rendered } else { halve(&rendered)? };
         let (w, h) = (pixmap.width(), pixmap.height());
         let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
@@ -742,7 +764,7 @@ impl Session {
             pixel_per_pt: typst::utils::Scalar::new((dpi / 72.0).into()),
             render_bleed: bleed,
         };
-        let pixmap = typst_render::render(&p, &opts);
+        let pixmap = crate::composite::render_page(&p, &opts, &self.generated.effects);
         let count = (pixmap.width() as usize) * (pixmap.height() as usize);
         if count == 0 {
             return Some(0.0);
@@ -1121,7 +1143,7 @@ fn frame_print(frame: &typst::layout::Frame, known: &Prints, next: &mut Prints) 
     parts.push(hash128(&size));
     for (pos, item) in items {
         match item {
-            FrameItem::Group(g) => parts.push(hash128(&(pos, g.transform, &g.clip, frame_print(&g.frame, known, next)))),
+            FrameItem::Group(g) => parts.push(hash128(&(pos, g.transform, &g.clip, g.label, frame_print(&g.frame, known, next)))),
             FrameItem::Text(t) => {
                 parts.push(hash128(&(pos, &t.font, t.size, &t.fill, &t.stroke, t.lang, t.region, &t.text, GlyphRunHash(&t.glyphs))));
             }
@@ -1139,16 +1161,20 @@ fn frame_print(frame: &typst::layout::Frame, known: &Prints, next: &mut Prints) 
 /// A hash of what a frame draws, leaving out where in the generated
 /// program each piece came from: those positions differ between a document
 /// edited in place and the same document laid out afresh.
-/// Lazy raster placeholders are hashed by their deterministic image spec and
-/// underlying byte hash so CLI (disk mtime) and WASM (in-memory) match exactly.
+/// Lazy raster placeholders, soft shadows, and compositing effects are hashed
+/// deterministically so CLI (disk mtime) and WASM (in-memory) match exactly.
 fn print_of(
     frame: &typst::layout::Frame,
     lazy_images: &HashMap<u128, crate::lazy_images::LazyImageSpec>,
+    lazy_shadows: &HashMap<u128, crate::blur::ShadowSpec>,
+    effects: &HashMap<u64, crate::effects::Effect>,
     files: &Files,
 ) -> u128 {
     fn visit(
         frame: &typst::layout::Frame,
         lazy_images: &HashMap<u128, crate::lazy_images::LazyImageSpec>,
+        lazy_shadows: &HashMap<u128, crate::blur::ShadowSpec>,
+        effects: &HashMap<u64, crate::effects::Effect>,
         files: &Files,
         out: &mut Vec<u128>,
     ) {
@@ -1159,7 +1185,17 @@ fn print_of(
             match item {
                 FrameItem::Group(g) => {
                     out.push(hash128(&(pos, g.transform, &g.clip)));
-                    visit(&g.frame, lazy_images, files, out);
+                    if let Some(eff) = crate::effects::key_of(g.label).and_then(|k| effects.get(&k)).filter(|e| e.needs_compositing()) {
+                        out.push(hash128(&(
+                            "comp",
+                            eff.opacity.to_bits(),
+                            eff.blend.map(|b| b.as_str()),
+                            eff.isolate,
+                            eff.backdrop_blur_pt.map(f64::to_bits),
+                            eff.backdrop_clip.as_ref().map(|c| format!("{c:?}")),
+                        )));
+                    }
+                    visit(&g.frame, lazy_images, lazy_shadows, effects, files, out);
                     out.push(0);
                 }
                 FrameItem::Text(t) => {
@@ -1173,6 +1209,19 @@ fn print_of(
                             .map(|b| hash128(b.as_slice()))
                             .unwrap_or(spec.version);
                         let filter_json = spec.filter.as_ref().and_then(|f| serde_json::to_string(f).ok()).unwrap_or_default();
+                        let mask_hash = spec.mask.as_ref().map(|m| {
+                            let ext_hash = m.mask_src.as_deref().and_then(|ms| files.read(ms)).map(|b| hash128(b.as_slice()));
+                            hash128(&(
+                                m.feather_x.to_bits(),
+                                m.feather_y.to_bits(),
+                                m.shape_ellipse,
+                                format!("{:?}", m.gradient),
+                                &m.mask_src,
+                                ext_hash,
+                                m.mask_alpha_mode,
+                                m.invert,
+                            ))
+                        });
                         out.push(hash128(&(
                             "lazy",
                             pos,
@@ -1184,7 +1233,10 @@ fn print_of(
                             filter_json,
                             spec.opacity.to_bits(),
                             content_hash,
+                            mask_hash,
                         )));
+                    } else if let Some(sh) = crate::lazy_images::lookup_shadow(image, lazy_shadows) {
+                        out.push(hash128(&("lazy-shadow", pos, size, format!("{sh:?}"))));
                     } else {
                         out.push(hash128(&(pos, image, size)));
                     }
@@ -1195,6 +1247,6 @@ fn print_of(
         }
     }
     let mut parts = Vec::new();
-    visit(frame, lazy_images, files, &mut parts);
+    visit(frame, lazy_images, lazy_shadows, effects, files, &mut parts);
     typst::utils::hash128(&parts)
 }

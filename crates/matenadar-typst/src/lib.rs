@@ -4,9 +4,11 @@
 //! the way a printer would.
 
 pub mod barcode;
+pub mod blur;
 pub mod caret;
 pub mod chart;
 pub mod check;
+pub mod composite;
 pub mod editor;
 pub mod effects;
 pub mod generate;

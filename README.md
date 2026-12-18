@@ -62,7 +62,7 @@ fast and deterministic.
 <td valign="top">
 
 **Designed pages are first-class.**
-Fixed pages with placed elements, masters with presets (`a4`, `letter`, `16:9`, `social`…) and conditional layers, flow `row`/`grid`/`rule` layouts, vector 1D barcodes, print-crisp charts, speaker notes, PDF/A-3b + Factur-X attachments, deterministic `max_ppi` downsampling, margin notes, letter grids, lettering drawn as outlines, QR codes, inline SVG, pen marks, shadows and components. Documents that once needed a hand-written HTML/CSS engine can be expressed directly.
+Fixed pages with placed elements, masters with presets (`a4`, `letter`, `16:9`, `social`…) and conditional layers, flow `row`/`grid`/`rule` layouts, soft Gaussian drop shadows, all 16 PDF/CSS blend modes, isolated group opacity, frosted-glass `backdrop_blur`, feathered/gradient/image alpha masks, infinite-DPI vector text-as-mask clipping, named PDF `/Separation` spot colours (foil, Pantone, non-printing dielines), vector 1D barcodes, print-crisp charts, speaker notes, PDF/A-3b + Factur-X attachments, deterministic `max_ppi` downsampling, margin notes, letter grids, lettering drawn as outlines, QR codes, inline SVG, pen marks and components. Documents that once needed a hand-written HTML/CSS engine can be expressed directly.
 
 </td>
 <td valign="top">

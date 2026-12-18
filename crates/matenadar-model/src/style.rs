@@ -481,12 +481,33 @@ pub struct NoteColumn {
     pub spacing: Option<Length>,
 }
 
-/// The design: colours, fonts, styles, masters and components.
+/// A named spot colorant for print separations (Pantone, metallic foil, emboss,
+/// varnish, or cut/die-line plate). Renders with `fallback` on screen and emits
+/// a PDF `/Separation` colour space in print exports.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpotColor {
+    /// Separation colorant name in PDF (e.g. `"PANTONE 871 C"`, `"FOIL_GOLD"`,
+    /// `"all"` for registration marks). Omit or set `null` for non-printing plates
+    /// such as varnish, emboss, or die-lines (`color.spot(none, ...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Process fallback colour for screen previews and non-spot printers.
+    pub fallback: Color,
+    /// Default tint percentage `0..=100` (default `100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f64>,
+}
+
+/// The design: colours, spot separations, fonts, styles, masters and components.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Design {
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub colors: IndexMap<String, Color>,
+    /// Named spot colorants for print separations (`foil`, `pantone`, `varnish`…).
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub spots: IndexMap<String, SpotColor>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub fonts: IndexMap<String, FontStack>,
     /// Defaults for all text.

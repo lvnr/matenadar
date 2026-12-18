@@ -62,7 +62,7 @@ export interface Hit {
 
 export interface Issue {
   severity: "error" | "warning" | "info";
-  code: "overflow" | "text-in-margin" | "low-resolution" | "missing-glyph" | "fallback-font" | "widow" | "orphan" | "missing-file" | "compiler";
+  code: "overflow" | "text-in-margin" | "overlap" | "low-resolution" | "color-in-black-ink" | "missing-glyph" | "fallback-font" | "widow" | "orphan" | "missing-file" | "compiler";
   page?: number;
   node?: string;
   message: string;
@@ -151,9 +151,13 @@ export interface CheckOptions {
   safe?: string | number;
   /** The spine-side inside margin (defaults to a page-count-scaled spine gutter). */
   gutter?: string | number;
+  /** Explicit asymmetric safe-area insets (overrides `safe` and `gutter`). */
+  safe_insets?: { top?: string | number; right?: string | number; bottom?: string | number; left?: string | number };
   min_ppi?: number;
   /** Hold the pages to a black-ink interior even when the document doesn't say it is one. */
   ink?: "black" | "color";
+  /** Flag bounding-box overlaps between distinct non-decorative placed text elements (default false). */
+  check_overlaps?: boolean;
 }
 
 export interface RenderOptions {

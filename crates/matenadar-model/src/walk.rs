@@ -166,8 +166,21 @@ pub fn visit_styles<'a>(
                         on_style(s);
                         on_text(&s.text);
                     }
+                    if let Some(crate::element::Clip::Spec(crate::element::ClipSpec::Text(ct))) = &t.clip {
+                        on_text(&ct.style);
+                    }
                     visit_inlines(&t.content, on_text);
                     visit_blocks(&t.blocks, on_style, on_text);
+                }
+                Element::Image(i) => {
+                    if let Some(crate::element::Clip::Spec(crate::element::ClipSpec::Text(ct))) = &i.clip {
+                        on_text(&ct.style);
+                    }
+                }
+                Element::Rect(s) | Element::Ellipse(s) => {
+                    if let Some(crate::element::Clip::Spec(crate::element::ClipSpec::Text(ct))) = &s.clip {
+                        on_text(&ct.style);
+                    }
                 }
                 Element::Lettering(l) => on_text(&l.style),
                 Element::LetterGrid(g) => {
@@ -182,7 +195,12 @@ pub fn visit_styles<'a>(
                     }
                     visit_inlines(&b.content, on_text);
                 }
-                Element::Group(g) => visit_elements(&g.children, on_style, on_text),
+                Element::Group(g) => {
+                    if let Some(crate::element::Clip::Spec(crate::element::ClipSpec::Text(ct))) = &g.clip {
+                        on_text(&ct.style);
+                    }
+                    visit_elements(&g.children, on_style, on_text);
+                }
                 Element::Panels(p) => {
                     for row in &p.rows {
                         for panel in &row.panels {

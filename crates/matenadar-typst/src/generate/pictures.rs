@@ -62,9 +62,16 @@ impl Gen<'_> {
     }
 
     /// Returns a lazy dimension-exact SVG placeholder path for any valid raster
-    /// asset (deferring decoding, filtering, and opacity until page render or
-    /// PDF export), or falls back to the eager path for SVGs / unreadable headers.
-    pub fn picture_with_opacity(&mut self, path: &str, own: Option<&Filter>, opacity: f64) -> String {
+    /// asset (deferring decoding, filtering, masking, and opacity until page render
+    /// or PDF export), or falls back to the eager path for SVGs / unreadable headers.
+    pub fn picture_with_mask(
+        &mut self,
+        path: &str,
+        own: Option<&Filter>,
+        opacity: f64,
+        mask: Option<crate::tone::ResolvedImageMask>,
+    ) -> String {
+        let mask = mask.filter(|m| !m.is_empty());
         if path.to_lowercase().ends_with(".svg") {
             if opacity < 1.0 {
                 return self.faded(path, opacity).unwrap_or_else(|| path.to_string());
@@ -76,7 +83,8 @@ impl Gen<'_> {
             let version = self.assets.version(path).unwrap_or(0);
             let filter_str = filter.as_ref().and_then(|f| serde_json::to_string(f).ok()).unwrap_or_default();
             let op_milli = (opacity * 1000.0).round() as i64;
-            let spec_id = typst::utils::hash128(&(path, version, &filter_str, op_milli, info.width, info.height));
+            let mask_hash = mask.as_ref().map(|m| typst::utils::hash128(&format!("{m:?}")));
+            let spec_id = typst::utils::hash128(&(path, version, &filter_str, op_milli, info.width, info.height, mask_hash));
             let spec = crate::lazy_images::LazyImageSpec {
                 path: path.to_string(),
                 width: info.width,
@@ -85,17 +93,36 @@ impl Gen<'_> {
                 filter,
                 opacity,
                 version,
+                mask,
             };
             let svg = crate::lazy_images::placeholder_svg(&spec, spec_id);
             let svg_hash = typst::utils::hash128(&svg);
             self.lazy_images.insert(svg_hash, spec);
             return self.file("svg", svg);
         }
+        if let Some(m) = mask {
+            if let Some(raw) = self.assets.read(path) {
+                let mask_bytes = m.mask_src.as_deref().and_then(|ms| self.assets.read(ms));
+                if let Some((data, ext)) = crate::tone::apply_with_mask(
+                    &raw,
+                    filter.as_ref(),
+                    opacity,
+                    Some(&m),
+                    mask_bytes.as_deref(),
+                ) {
+                    return self.file(ext, data);
+                }
+            }
+        }
         match filter {
             Some(f) => self.toned(path, &f, opacity).unwrap_or_else(|| path.to_string()),
             None if opacity < 1.0 => self.faded(path, opacity).unwrap_or_else(|| path.to_string()),
             None => path.to_string(),
         }
+    }
+
+    pub fn picture_with_opacity(&mut self, path: &str, own: Option<&Filter>, opacity: f64) -> String {
+        self.picture_with_mask(path, own, opacity, None)
     }
 
     /// A picture's path as the compiler should draw it: a lazy placeholder for

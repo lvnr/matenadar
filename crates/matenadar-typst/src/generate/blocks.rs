@@ -1,17 +1,25 @@
 //! Blocks: what flows through a section's pages and fills frames.
 
+use std::sync::Arc;
+
+use matenadar_model::Style;
 use matenadar_model::block::{Block, Cell, Inline, ListItem, Para, content_of, plain_text};
 use matenadar_model::style::Align;
 use matenadar_model::units::num;
 
+use super::inline::Words;
+use super::names::Styled;
 use super::typ::{insets, radius, str_lit};
 use super::{Gen, label_safe};
 
+/// How many balanced widths are kept, before starting over.
+const WIDTHS_KEPT: usize = 8192;
+
 /// How a list of blocks is being written.
 #[derive(Clone)]
-pub struct FlowCx {
-    /// The Typst expression of the default paragraph style.
-    pub style: String,
+pub(super) struct FlowCx {
+    /// The default paragraph style.
+    pub style: Styled,
     /// Inside a frame that shrinks to fit: styles take `k`.
     pub scaled: bool,
     /// Paragraphs as wide as their text, not the column (for fitting type to a width).
@@ -32,13 +40,11 @@ pub fn track(t: &matenadar_model::block::Track) -> String {
 }
 
 impl Gen<'_> {
-    pub fn flow(&mut self, blocks: &[Block], style: &str, scaled: bool) {
-        self.flow_with_width(blocks, style, scaled, None);
+    pub(super) fn flow(&mut self, blocks: &[Block], style: &Styled, scaled: bool) {
+        self.flow_in(blocks, &FlowCx { style: style.clone(), scaled, hug: self.hug, width_pt: None });
     }
 
-    pub fn flow_with_width(&mut self, blocks: &[Block], style: &str, scaled: bool, width_pt: Option<f64>) {
-        let hug = self.hug;
-        let cx = FlowCx { style: style.to_string(), scaled, hug, width_pt };
+    pub(super) fn flow_in(&mut self, blocks: &[Block], cx: &FlowCx) {
         let mut prev_para = false;
         for (i, b) in blocks.iter().enumerate() {
             // Margin notes after a block sit level with it (and stack under
@@ -51,15 +57,15 @@ impl Gen<'_> {
                     .any(|m| m.at.as_deref() != Some("here"))
             {
                 self.anchors += 1;
-                Some(format!("mt-a-{}-{}", self.chunk_tag, self.anchors))
+                Some(Arc::<str>::from(format!("mt-a-{}-{}", self.chunk_tag, self.anchors)))
             } else {
                 None
             };
             let first = !prev_para;
-            self.block(b, &cx, first, anchor.as_deref());
+            self.block(b, cx, first, anchor.as_deref());
             // After the block: flows inside it (a box's) set their own.
             if !is_margin {
-                self.margin_anchor = anchor;
+                self.flowing.margin_anchor = anchor;
             }
             prev_para = match b {
                 Block::P(_) => true,
@@ -73,32 +79,29 @@ impl Gen<'_> {
         if cx.scaled { ", k: k" } else { "" }
     }
 
-    fn style_expr(&mut self, name: Option<&str>, set: Option<&matenadar_model::Style>, cx: &FlowCx) -> String {
+    fn style_in(&mut self, name: Option<&str>, set: Option<&Style>, cx: &FlowCx) -> Styled {
         match (name, set) {
-            (Some(n), s) => self.style_with(n, s),
+            (Some(n), s) => self.styled_with(n, s),
             (None, None) => cx.style.clone(),
-            (None, Some(over)) => {
-                // Overrides on the flow's default style: resolve that style's name when it is a named one.
-                let base = self.styles_by_var(&cx.style);
-                self.style_with(base.as_deref().unwrap_or(""), Some(over))
-            }
+            // Overrides on the flow's default style: by its name, when it is a named one.
+            (None, over) => self.styled_with(cx.style.name.as_deref().unwrap_or(""), over),
         }
     }
 
-    fn styles_by_var(&self, var: &str) -> Option<String> {
-        self.style_names().find(|(_, v)| *v == var).map(|(n, _)| n.to_string())
+    /// The style of a name, or else the flow's.
+    fn styled_or(&self, name: Option<&str>, cx: &FlowCx) -> Styled {
+        name.map_or_else(|| cx.style.clone(), |n| self.styled(n))
     }
 
-    pub fn block(&mut self, b: &Block, cx: &FlowCx, first: bool, anchor: Option<&str>) {
+    fn block(&mut self, b: &Block, cx: &FlowCx, first: bool, anchor: Option<&str>) {
         let start = self.out.len();
         let k = self.k(cx);
         if let Some(a) = anchor
             && !matches!(b, Block::P(_) | Block::Box(_))
         {
             // At the block's top edge, outside any inset.
-            self.raw(&format!("#metadata(none) <{a}>\n"));
+            self.put(format_args!("#metadata(none) <{a}>\n"));
         }
-        let marker = |_: &mut Self| {};
         match b {
             Block::P(p) => {
                 self.paragraph(p, cx, first, anchor);
@@ -109,24 +112,22 @@ impl Gen<'_> {
                     let n = format!("h{}", h.level);
                     self.doc.design.styles.contains_key(&n).then_some(n)
                 });
-                let st = self.style_expr(name.as_deref(), h.set.as_ref(), cx);
+                let st = self.style_in(name.as_deref(), h.set.as_ref(), cx);
                 let content = content_of(&h.text, &h.content);
                 let title = h.short.clone().unwrap_or_else(|| plain_text(&content));
-                self.raw(&format!("#mt-head({}, {}, {}, {st}{k})[", h.level.max(1), h.outline.unwrap_or(true), str_lit(&title)));
+                self.put(format_args!("#mt-head({}, {}, {}, {st}{k})[", h.level.max(1), h.outline.unwrap_or(true), str_lit(&title)));
                 self.label(h.id.as_deref());
-                marker(self);
                 self.inlines(h.id.as_deref(), &content);
                 self.raw("]\n");
             }
             Block::Break(x) => {
                 let name = x.style.clone().or_else(|| self.doc.design.styles.contains_key("break").then(|| "break".to_string()));
                 let st = match &name {
-                    Some(n) => self.style_var(n),
+                    Some(n) => self.styled(n).to_string(),
                     None => "(above: 1em, below: 1em, align: \"center\", text: (:))".to_string(),
                 };
-                self.raw(&format!("#mt-par({st}, first: true{k})[#align(center)["));
+                self.put(format_args!("#mt-par({st}, first: true{k})[#align(center)["));
                 self.label(x.id.as_deref());
-                marker(self);
                 let text = x.text.clone().unwrap_or_else(|| "*  *  *".into());
                 self.inlines(None, &[Inline::Plain(text)]);
                 self.raw("]]\n");
@@ -173,17 +174,16 @@ impl Gen<'_> {
                 let body_start = format!("block(above: {above}, below: {below}, breakable: false, width: 100%, align({al}, {{ ");
                 let float = matches!(f.float.as_deref(), Some("top") | Some("bottom"));
                 if float {
-                    self.raw(&format!("#place({}, float: true, clearance: 1em, {body_start}", f.float.as_deref().unwrap_or("top")));
+                    self.put(format_args!("#place({}, float: true, clearance: 1em, {body_start}", f.float.as_deref().unwrap_or("top")));
                 } else {
-                    self.raw(&format!("#{body_start}"));
+                    self.put(format_args!("#{body_start}"));
                 }
                 self.raw("[");
                 self.label(f.id.as_deref());
                 if let Some((number, label)) = &numbered {
                     self.figure_marker(f, number, label);
                 }
-                marker(self);
-                self.raw(&format!("]; {img}"));
+                self.put(format_args!("]; {img}"));
                 self.caption(f, numbered.as_ref(), cx, "; ");
                 self.raw(if float { " }))\n" } else { " }))\n" });
                 if float {
@@ -241,7 +241,7 @@ impl Gen<'_> {
                     open = format!("block(width: 100%, above: {above}, below: {below}, breakable: {breakable}, {open}");
                     close.push(')');
                 }
-                self.raw(&format!("#{open}"));
+                self.put(format_args!("#{open}"));
                 self.label(x.id.as_deref());
                 if let Some(a) = anchor {
                     // At the box's top edge: a marker would otherwise stick to its first line.
@@ -250,15 +250,15 @@ impl Gen<'_> {
                         Some(matenadar_model::style::Insets::Sides(sd)) => sd.top.or(sd.y).map(|l| l.typst()).unwrap_or_else(|| "0pt".into()),
                         None => "0pt".into(),
                     };
-                    self.raw(&format!("#place(top + left, dy: -{top}, [#metadata(none) <{a}>])"));
+                    self.put(format_args!("#place(top + left, dy: -{top}, [#metadata(none) <{a}>])"));
                 }
-                let inner = FlowCx { style: x.style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| cx.style.clone()), scaled: cx.scaled, hug: cx.hug, width_pt: None };
-                self.flow(&x.blocks, &inner.style.clone(), inner.scaled);
-                self.raw(&format!("{close}\n"));
+                let st = self.styled_or(x.style.as_deref(), cx);
+                self.flow(&x.blocks, &st, cx.scaled);
+                self.put(format_args!("{close}\n"));
             }
-            Block::Table(t) => self.table(t, cx, anchor),
+            Block::Table(t) => self.table(t, cx),
             Block::List(l) => {
-                let st = l.style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| cx.style.clone());
+                let st = self.styled_or(l.style.as_deref(), cx);
                 let ordered = l.ordered.unwrap_or(false);
                 let marker_span = l.marker_style.as_deref().map(|n| self.span_var(n));
                 let shape = l.marker_shape.as_ref().map(|m| {
@@ -304,28 +304,26 @@ impl Gen<'_> {
                 args.push(format!("indent: {}", l.indent.map(|i| i.typst()).unwrap_or_else(|| "0pt".into())));
                 args.push(format!("body-indent: {}", l.gap.map(|i| i.typst()).unwrap_or_else(|| "0.5em".into())));
                 args.push(format!("spacing: {}", l.spacing.map(|i| i.typst()).unwrap_or_else(|| "0pt".into())));
-                self.raw(&format!("#block(width: 100%, above: 0.6em, below: 0.6em)[#set text(..{st}.text);"));
+                self.put(format_args!("#block(width: 100%, above: 0.6em, below: 0.6em)[#set text(..{st}.text);"));
                 self.label(l.id.as_deref());
-                marker(self);
-                self.raw(&format!("#{}({}", if ordered { "enum" } else { "list" }, args.join(", ")));
+                self.put(format_args!("#{}({}", if ordered { "enum" } else { "list" }, args.join(", ")));
                 for item in &l.items {
                     self.raw(", [");
                     match item {
                         ListItem::Text(t) => {
-                            self.raw(&format!("#mt-par({st}, first: true{k})["));
-                            self.inlines(None, &[Inline::Plain(t.clone())]);
+                            self.put(format_args!("#mt-par({st}, first: true{k})["));
+                            self.plain(None, 0, t);
                             self.raw("]");
                         }
-                        ListItem::Blocks(bs) => self.flow(bs, &st.clone(), cx.scaled),
+                        ListItem::Blocks(bs) => self.flow(bs, &st, cx.scaled),
                     }
                     self.raw("]");
                 }
                 self.raw(")]\n");
             }
             Block::Code(c) => {
-                let st = c.style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| {
-                    if self.doc.design.styles.contains_key("code") { self.style_var("code") } else { cx.style.clone() }
-                });
+                let code = self.doc.design.styles.contains_key("code").then_some("code");
+                let st = self.styled_or(c.style.as_deref().or(code), cx);
                 let mut args = vec!["width: 100%".to_string()];
                 if let Some(f) = &c.fill {
                     args.push(format!("fill: {}", self.pal.fill(f)));
@@ -342,10 +340,9 @@ impl Gen<'_> {
                 args.push(format!("breakable: {}", c.breakable.unwrap_or(true)));
                 args.push(format!("above: {}", c.space_before.map(|l| l.typst()).unwrap_or_else(|| "0.8em".into())));
                 args.push(format!("below: {}", c.space_after.map(|l| l.typst()).unwrap_or_else(|| "0.8em".into())));
-                self.raw(&format!("#block({})[", args.join(", ")));
+                self.put(format_args!("#block({})[", args.join(", ")));
                 self.label(c.id.as_deref());
-                marker(self);
-                self.raw(&format!(
+                self.put(format_args!(
                     "#show raw: set text(..{st}.text);#set par(leading: 0pt, spacing: 0pt, justify: false);#raw({}, block: true)]\n",
                     str_lit(&c.text)
                 ));
@@ -366,9 +363,8 @@ impl Gen<'_> {
                 args.push("breakable: false".into());
                 args.push(format!("above: {}", c.space_before.map(|l| l.typst()).unwrap_or_else(|| "0.8em".into())));
                 args.push(format!("below: {}", c.space_after.map(|l| l.typst()).unwrap_or_else(|| "0.8em".into())));
-                self.raw(&format!("#align({}, block({})[#set align(left + top);", align_word(c.align), args.join(", ")));
+                self.put(format_args!("#align({}, block({})[#set align(left + top);", align_word(c.align), args.join(", ")));
                 self.label(c.id.as_deref());
-                marker(self);
                 for e in &c.elements {
                     self.element(e, cx.scaled);
                 }
@@ -382,15 +378,13 @@ impl Gen<'_> {
                         if !x.blocks.is_empty() {
                             self.raw("#block(width: 100%)[");
                             self.label(u.id.as_deref());
-                            marker(self);
-                            self.flow(&x.blocks, &cx.style.clone(), cx.scaled);
+                            self.flow(&x.blocks, &cx.style, cx.scaled);
                             self.raw("]\n");
                         } else {
                             let w = x.w.map(|w| w.typst()).unwrap_or_else(|| "100%".into());
                             let h = x.h.map(|h| h.typst()).unwrap_or_else(|| "auto".into());
-                            self.raw(&format!("#block(width: {w}, height: {h}, breakable: false)["));
+                            self.put(format_args!("#block(width: {w}, height: {h}, breakable: false)["));
                             self.label(u.id.as_deref());
-                            marker(self);
                             for e in &x.elements {
                                 self.element(e, cx.scaled);
                             }
@@ -410,9 +404,9 @@ impl Gen<'_> {
                     _ => "",
                 };
                 let args: Vec<&str> = [weak, to].into_iter().filter(|a| !a.is_empty()).collect();
-                self.raw(&format!("#pagebreak({})\n", args.join(", ")));
+                self.put(format_args!("#pagebreak({})\n", args.join(", ")));
             }
-            Block::Space(s) => self.raw(&format!("#v({}, weak: {})\n", track(&s.h), s.weak.unwrap_or(true))),
+            Block::Space(s) => self.put(format_args!("#v({}, weak: {})\n", track(&s.h), s.weak.unwrap_or(true))),
             Block::ColumnBreak(_) => self.raw("#colbreak()\n"),
             Block::Columns(c) => {
                 let gutter = c.gutter.map(|g| g.typst()).unwrap_or_else(|| "12pt".into());
@@ -420,25 +414,23 @@ impl Gen<'_> {
                 if c.balance == Some(true) {
                     self.raw("#block(width: 100%)[");
                     self.label(c.id.as_deref());
-                    marker(self);
-                    self.raw(&format!("#mt-balance({}, {gutter}, {rule}, (", c.count.max(1)));
+                    self.put(format_args!("#mt-balance({}, {gutter}, {rule}, (", c.count.max(1)));
                     for b in &c.blocks {
                         self.raw("[");
-                        self.flow(std::slice::from_ref(b), &cx.style.clone(), cx.scaled);
+                        self.flow(std::slice::from_ref(b), &cx.style, cx.scaled);
                         self.raw("], ");
                     }
                     self.raw("))]\n");
                 } else {
-                    self.raw(&format!("#block(width: 100%)[#set columns(gutter: {gutter});#columns({})[", c.count.max(1)));
+                    self.put(format_args!("#block(width: 100%)[#set columns(gutter: {gutter});#columns({})[", c.count.max(1)));
                     self.label(c.id.as_deref());
-                    marker(self);
-                    self.flow(&c.blocks, &cx.style.clone(), cx.scaled);
+                    self.flow(&c.blocks, &cx.style, cx.scaled);
                     self.raw("]]\n");
                 }
             }
             Block::Margin(m) => {
-                let notes = self.notes.clone();
-                let (side, w, gap, spacing, nst) = match &notes {
+                let notes = self.flowing.notes.clone();
+                let (side, w, gap, spacing, nst) = match notes.as_deref() {
                     Some(n) => (
                         n.side.clone().unwrap_or_else(|| "outside".into()),
                         n.width.typst(),
@@ -451,27 +443,22 @@ impl Gen<'_> {
                         ("outside".into(), "1in".into(), "12pt".into(), "6pt".into(), None)
                     }
                 };
-                let st = m
-                    .style
-                    .clone()
-                    .or(nst)
-                    .or_else(|| self.doc.design.styles.contains_key("note").then(|| "note".to_string()))
-                    .map(|n| self.style_var(&n))
-                    .unwrap_or_else(|| cx.style.clone());
-                let anchor_label = self.margin_anchor.clone();
+                let name = m.style.clone().or(nst).or_else(|| self.doc.design.styles.contains_key("note").then(|| "note".to_string()));
+                let st = self.styled_or(name.as_deref(), cx);
+                let anchor_label = self.flowing.margin_anchor.clone();
                 let anchor = match (&m.at, anchor_label) {
                     (Some(at), _) if at == "here" => "none".to_string(),
                     (_, Some(l)) => format!("<{l}>"),
                     _ => "none".to_string(),
                 };
                 let dy = m.dy.map(|d| d.typst()).unwrap_or_else(|| "0pt".into());
-                self.raw(&format!("#mt-note({}, {w}, {gap}, {spacing}, {anchor}, {dy})[", str_lit(&side)));
+                self.put(format_args!("#mt-note({}, {w}, {gap}, {spacing}, {anchor}, {dy})[", str_lit(&side)));
                 self.label(m.id.as_deref());
                 if !m.blocks.is_empty() {
                     self.flow(&m.blocks, &st, false);
                 } else {
                     let content = content_of(&m.text, &m.content);
-                    self.raw(&format!("#mt-par({st}, first: true)["));
+                    self.put(format_args!("#mt-par({st}, first: true)["));
                     self.inlines(m.id.as_deref(), &content);
                     self.raw("]");
                 }
@@ -486,33 +473,33 @@ impl Gen<'_> {
                             Some(s) => format!("{s}-{lvl}"),
                             None => format!("toc-{lvl}"),
                         };
-                        if self.doc.design.styles.contains_key(&name) { self.style_var(&name) } else { cx.style.clone() }
+                        let known = self.doc.design.styles.contains_key(&name);
+                        self.styled_or(known.then_some(name.as_str()), cx).to_string()
                     })
                     .collect();
                 let leader = match &t.leader {
                     Some(l) => format!("[{}]", super::escape::escape(l).0),
                     None => "none".into(),
                 };
-                self.raw(&format!("#block(width: 100%)["));
+                self.raw("#block(width: 100%)[");
                 self.label(t.id.as_deref());
-                self.raw(&format!("#mt-toc({depth}, ({},), {leader})]\n", styles.join(", ")));
+                self.put(format_args!("#mt-toc({depth}, ({},), {leader})]\n", styles.join(", ")));
             }
             Block::Lof(l) => {
                 let name = l.style.clone().or_else(|| ["lof", "toc-1"].into_iter().find(|n| self.doc.design.styles.contains_key(*n)).map(str::to_string));
-                let st = name.map(|n| self.style_var(&n)).unwrap_or_else(|| cx.style.clone());
+                let st = self.styled_or(name.as_deref(), cx);
                 let leader = match &l.leader {
                     Some(l) => format!("[{}]", super::escape::escape(l).0),
                     None => "none".into(),
                 };
                 self.raw("#block(width: 100%)[");
                 self.label(l.id.as_deref());
-                self.raw(&format!("#mt-lof({st}, {leader})]\n"));
+                self.put(format_args!("#mt-lof({st}, {leader})]\n"));
             }
             Block::Keep(x) => {
                 self.raw("#block(breakable: false, width: 100%)[");
                 self.label(x.id.as_deref());
-                marker(self);
-                self.flow(&x.blocks, &cx.style.clone(), cx.scaled);
+                self.flow(&x.blocks, &cx.style, cx.scaled);
                 self.raw("]\n");
             }
             Block::Row(r) => {
@@ -565,9 +552,9 @@ impl Gen<'_> {
                 let al = align_word(r.align);
                 let above = r.space_before.map(|l| l.typst()).unwrap_or_else(|| "0.6em".into());
                 let below = r.space_after.map(|l| l.typst()).unwrap_or_else(|| "0.6em".into());
-                self.raw(&format!("#block(width: 100%, above: {above}, below: {below}, breakable: false)["));
+                self.put(format_args!("#block(width: 100%, above: {above}, below: {below}, breakable: false)["));
                 self.label(r.id.as_deref());
-                self.raw(&format!("#align({al}, line(length: {width}, stroke: {stroke}))]\n"));
+                self.put(format_args!("#align({al}, line(length: {width}, stroke: {stroke}))]\n"));
             }
             Block::Barcode(bc) => {
                 let avail = self.content_width_pt();
@@ -577,9 +564,9 @@ impl Gen<'_> {
                 let above = bc.space_before.map(|l| l.typst()).unwrap_or_else(|| "0.6em".into());
                 let below = bc.space_after.map(|l| l.typst()).unwrap_or_else(|| "0.6em".into());
                 let body = self.barcode_body(&bc.spec, w, h);
-                self.raw(&format!("#block(width: 100%, above: {above}, below: {below}, breakable: false)["));
+                self.put(format_args!("#block(width: 100%, above: {above}, below: {below}, breakable: false)["));
                 self.label(bc.id.as_deref());
-                self.raw(&format!("#align({al}, {body})]\n"));
+                self.put(format_args!("#align({al}, {body})]\n"));
             }
             Block::Chart(ch) => {
                 let avail = self.content_width_pt();
@@ -590,16 +577,16 @@ impl Gen<'_> {
                 let above = ch.space_before.map(|l| l.typst()).unwrap_or_else(|| "0.6em".into());
                 let below = ch.space_after.map(|l| l.typst()).unwrap_or_else(|| "0.6em".into());
                 let body = self.chart_body(&ch.spec, w, h);
-                self.raw(&format!("#block(width: 100%, above: {above}, below: {below}, breakable: false)["));
+                self.put(format_args!("#block(width: 100%, above: {above}, below: {below}, breakable: false)["));
                 self.label(ch.id.as_deref());
-                self.raw(&format!("#align({al}, {body})]\n"));
+                self.put(format_args!("#align({al}, {body})]\n"));
             }
         }
         self.node(b.id(), b.kind(), start);
     }
 
     fn content_width_pt(&self) -> f64 {
-        let Some(m) = self.master_now.as_ref() else { return 360.0 };
+        let Some(m) = self.flowing.master.as_ref() else { return 360.0 };
         let g = super::PageGeom::of(m);
         (g.w - g.margins[2] - g.margins[3]).max(72.0)
     }
@@ -621,7 +608,7 @@ impl Gen<'_> {
         cells: &[matenadar_model::block::LayoutCell],
         cx: &FlowCx,
     ) {
-        let st = style.map(|n| self.style_var(n)).unwrap_or_else(|| cx.style.clone());
+        let st = self.styled_or(style, cx);
         let cols: Vec<String> = columns.iter().map(track).collect();
         let mut gargs = vec![format!("columns: ({},)", cols.join(", "))];
         if !rows.is_empty() {
@@ -640,9 +627,9 @@ impl Gen<'_> {
 
         let above = space_before.map(|l| l.typst()).unwrap_or_else(|| "0pt".into());
         let below = space_after.map(|l| l.typst()).unwrap_or_else(|| "0pt".into());
-        self.raw(&format!("#block(width: 100%, breakable: {breakable}, above: {above}, below: {below})["));
+        self.put(format_args!("#block(width: 100%, breakable: {breakable}, above: {above}, below: {below})["));
         self.label(id);
-        self.raw(&format!("#grid({}", gargs.join(", ")));
+        self.put(format_args!("#grid({}", gargs.join(", ")));
 
         let auto_cols: Vec<bool> = columns
             .iter()
@@ -685,8 +672,8 @@ impl Gen<'_> {
             } else {
                 cargs.push("inset: 0pt".into());
             }
-            let cst = cell.style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| st.clone());
-            self.raw(&format!("grid.cell({})[", cargs.join(", ")));
+            let cst = cell.style.as_deref().map_or_else(|| st.clone(), |n| self.styled(n));
+            self.put(format_args!("grid.cell({})[", cargs.join(", ")));
             if use_box {
                 let mut bargs = vec!["width: 100%".to_string()];
                 if let Some(f) = &cell.fill {
@@ -701,7 +688,7 @@ impl Gen<'_> {
                 if let Some(i) = &cell.inset {
                     bargs.push(format!("inset: {}", insets(i, cx.scaled)));
                 }
-                self.raw(&format!("#block({})[", bargs.join(", ")));
+                self.put(format_args!("#block({})[", bargs.join(", ")));
             }
             self.label(cell.id.as_deref());
             let outer = std::mem::replace(&mut self.hug, hug);
@@ -724,19 +711,16 @@ impl Gen<'_> {
             return;
         }
         let k = self.k(cx);
-        let st = match &f.caption_style {
-            Some(n) => self.style_var(n),
-            None if self.doc.design.styles.contains_key("caption") => self.style_var("caption"),
-            None => cx.style.clone(),
-        };
-        self.raw(&format!("{sep}mt-par({st}, first: true{k})["));
+        let known = self.doc.design.styles.contains_key("caption").then_some("caption");
+        let st = self.styled_or(f.caption_style.as_deref().or(known), cx);
+        self.put(format_args!("{sep}mt-par({st}, first: true{k})["));
         if let Some((_, label)) = numbered {
             let figs = self.doc.design.figures.clone().unwrap_or_default();
             let text = super::escape::escape(label).0;
             match &figs.span {
                 Some(span) => {
                     let var = self.span_var(span);
-                    self.raw(&format!("#mt-span({var}, [{text}])"));
+                    self.put(format_args!("#mt-span({var}, [{text}])"));
                 }
                 None => self.raw(&text),
             }
@@ -770,7 +754,7 @@ impl Gen<'_> {
             _ => "top",
         };
         let height = if kind == "half" { "50%" } else { "100%" };
-        self.raw(&format!("#place({at}, float: true, scope: \"parent\", clearance: 1em, block(width: 100%, height: {height}, breakable: false, {{ ["));
+        self.put(format_args!("#place({at}, float: true, scope: \"parent\", clearance: 1em, block(width: 100%, height: {height}, breakable: false, {{ ["));
         self.label(f.id.as_deref());
         if let Some((number, label)) = &numbered {
             self.figure_marker(f, number, label);
@@ -780,13 +764,13 @@ impl Gen<'_> {
         }
         self.raw("]; ");
         if kind == "bleed" {
-            let m = self.master_now.clone().unwrap_or_default();
+            let m = self.flowing.master.clone().unwrap_or_default();
             let g = super::PageGeom::of(&m);
             let b = m.bleed.and_then(|b| b.pt()).unwrap_or(0.0);
             let [top, _, a, c] = g.margins;
             // The page's left margin and bleed: a recto's left edge is the spine.
             let left = if g.mirrored { format!("if recto {{ {}pt }} else {{ {}pt }}", num(a), num(c)) } else { format!("{}pt", num(a)) };
-            self.raw(&format!(
+            self.put(format_args!(
                 "context {{ let recto = calc.odd(here().page()); let ml = {left}; let bl = if recto {{ 0pt }} else {{ {b}pt }}; place(top + left, dx: -ml - bl, dy: -{top}pt - {b}pt, box(width: {w}pt, height: {h}pt, clip: true, {picture})) }}",
                 b = num(b),
                 top = num(top),
@@ -810,7 +794,7 @@ impl Gen<'_> {
             let caption = if caption.is_empty() { "none".to_string() } else { caption };
             self.emit(&format!("mt-plate({}, ({}, {}, {}, {}), {draw}, {caption}, 0.6em)", str_lit(p), num(crop.x), num(crop.y), num(crop.w), num(crop.h)));
         } else {
-            self.raw(&format!("grid(columns: 100%, rows: (1fr, auto), row-gutter: 0.6em, align(center + horizon, {picture}), {{"));
+            self.put(format_args!("grid(columns: 100%, rows: (1fr, auto), row-gutter: 0.6em, align(center + horizon, {picture}), {{"));
             self.caption(f, numbered.as_ref(), cx, "");
             self.raw("})");
         }
@@ -819,31 +803,24 @@ impl Gen<'_> {
 
     fn paragraph(&mut self, p: &Para, cx: &FlowCx, first: bool, anchor: Option<&str>) {
         let start = self.out.len();
-        let st = self.style_expr(p.style.as_deref(), p.set.as_ref(), cx);
-        let page_break = p
-            .style
-            .as_deref()
-            .map(|n| self.doc.design.style(n).page_break_before == Some(true))
-            .unwrap_or(false);
-        if page_break {
+        let names = self.names.clone();
+        let own = p.style.as_deref().map(|n| names.style(n));
+        let st = self.style_in(p.style.as_deref(), p.set.as_ref(), cx);
+        if own.is_some_and(|s| s.page_break_before == Some(true)) {
             self.raw("#pagebreak(weak: true)\n");
         }
         let k = self.k(cx);
         // A drop cap needs plain text it can split into words.
-        let drop = p.style.as_deref().map(|n| self.doc.design.style(n).drop_cap.is_some()).unwrap_or(false)
-            || p.set.as_ref().is_some_and(|s| s.drop_cap.is_some());
-        let plain = match (&p.text, p.content.as_slice()) {
-            (Some(t), _) => Some(t.clone()),
-            (None, [matenadar_model::block::Inline::Plain(t)]) => Some(t.clone()),
-            _ => None,
-        };
+        let drop = own.is_some_and(|s| s.drop_cap.is_some()) || p.set.as_ref().is_some_and(|s| s.drop_cap.is_some());
+        let words = Words::of(&p.text, &p.content);
         // Whose words these are: the paragraph's, or (in a text frame) the frame's from `base` on.
-        let (node, base, labelled) = match p.id.as_deref().and_then(|id| self.owners.get(id)) {
-            Some((n, b, l)) => (Some(n.clone()), *b, *l),
-            None => (p.id.clone(), 0, true),
+        let owner = p.id.as_deref().and_then(|id| self.owners.get(id)).cloned();
+        let (node, base, labelled) = match &owner {
+            Some((n, b, l)) => (Some(n.as_str()), *b, *l),
+            None => (p.id.as_deref(), 0, true),
         };
-        let id = p.id.clone().filter(|_| labelled);
-        if drop && let Some(text) = plain.filter(|t| !t.trim().is_empty()) {
+        let id = p.id.as_deref().filter(|_| labelled);
+        if drop && let Some(text) = words.plain().filter(|t| !t.trim().is_empty()) {
             let lead = text.len() - text.trim_start().len();
             let mut chars = text.trim_start().chars();
             let mut cap: String = chars.next().map(String::from).unwrap_or_default();
@@ -851,59 +828,55 @@ impl Gen<'_> {
             if matches!(cap.as_str(), "“" | "\"" | "‘" | "'" | "«") {
                 cap.extend(chars.next());
             }
-            let rest: String = chars.collect();
+            let rest = chars.as_str();
             // The cap and the words as markup, so that every letter is the
             // paragraph's (for the caret); `mt-drop` sets the words around the cap.
-            self.raw(&format!("#mt-drop({st}, first: {first}{k}, ["));
+            self.put(format_args!("#mt-drop({st}, first: {first}{k}, ["));
             let mut at = base + lead;
-            self.plain(node.as_deref(), at, &cap);
+            self.plain(node, at, &cap);
             at += cap.len();
             self.raw("], (");
             // Each word with the space after it, so that spaces are the paragraph's too.
-            let words: Vec<&str> = rest.split(' ').collect();
-            for (i, word) in words.iter().enumerate() {
-                let spaced = if i + 1 < words.len() { format!("{word} ") } else { word.to_string() };
+            for spaced in rest.split_inclusive(' ').chain((rest.is_empty() || rest.ends_with(' ')).then_some("")) {
                 self.raw("[");
-                self.plain(node.as_deref(), at, &spaced);
+                self.plain(node, at, spaced);
                 self.raw("], ");
                 at += spaced.len();
             }
             self.raw("))");
-            if let Some(id) = id.as_deref().filter(|id| self.labels && label_safe(id)) {
-                self.raw(&format!("#metadata({}) <{id}>", str_lit(id)));
+            if let Some(id) = id.filter(|id| self.labels && label_safe(id)) {
+                self.marker(id);
             }
             self.raw("\n");
-            self.node(id.as_deref(), "p", start);
+            self.node(id, "p", start);
             return;
         }
         if let Some(a) = anchor {
             // At the paragraph's top edge, where CSS would put a note beside it.
-            self.raw(&format!("#metadata(none) <{a}>\n"));
+            self.put(format_args!("#metadata(none) <{a}>\n"));
         }
-        let content = content_of(&p.text, &p.content);
-        let mut resolved = match &p.style {
-            Some(n) => self.doc.design.style(n),
-            None => self.style_of(&cx.style),
+        // What the paragraph is set in, for what is acted on here.
+        let resolved: Arc<Style> = match (own, &p.set) {
+            (Some(own), None) => own.clone(),
+            (None, Some(over)) => Arc::new(cx.style.style.with(over)),
+            _ => st.style.clone(),
         };
-        if let Some(over) = &p.set {
-            resolved = resolved.with(over);
+        let nbsp_rel = if resolved.wrap.as_deref() == Some("pretty") { last_space(words) } else { None };
+        let balanced = self.precomputed_balanced_width(&resolved, words, nbsp_rel, cx);
+        self.put(format_args!("#mt-par({st}, first: {first}{k}{}", if cx.hug { ", w: auto" } else { "" }));
+        if let Some(bw) = balanced {
+            self.put(format_args!(", bw: {}pt", num(bw)));
         }
-        let nbsp_rel = if resolved.wrap.as_deref() == Some("pretty") { last_space(&content) } else { None };
-        let bw_arg = self
-            .precomputed_balanced_width(&resolved, &content, nbsp_rel, cx)
-            .map(|bw| format!(", bw: {}pt", num(bw)))
-            .unwrap_or_default();
-        let w = if cx.hug { ", w: auto" } else { "" };
-        self.raw(&format!("#mt-par({st}, first: {first}{k}{w}{bw_arg})["));
-        self.label(id.as_deref());
+        self.raw(")[");
+        self.label(id);
         self.nbsp_at = nbsp_rel.map(|n| n + base);
         // Typst hyphenates justified text unless told otherwise.
         self.hyphenating = resolved.text.hyphenate.unwrap_or(resolved.align == Some(Align::Justify));
-        self.inlines_at(node.as_deref(), base, &content);
+        self.words_at(node, base, words);
         self.hyphenating = false;
         self.nbsp_at = None;
         self.raw("]\n");
-        self.node(id.as_deref(), "p", start);
+        self.node(id, "p", start);
     }
 
     /// Computes a balanced paragraph's block width in Rust when the container width,
@@ -911,8 +884,8 @@ impl Gen<'_> {
     /// `layout()` + multi-pass `measure()` probes.
     fn precomputed_balanced_width(
         &mut self,
-        resolved: &matenadar_model::Style,
-        content: &[Inline],
+        resolved: &Style,
+        words: Words,
         nbsp_rel: Option<usize>,
         cx: &FlowCx,
     ) -> Option<f64> {
@@ -969,13 +942,15 @@ impl Gen<'_> {
 
         // Fast check that all inlines are plain text, line breaks, or simple styled runs,
         // and build a cache key ignoring non-layout properties (color/outline/fill).
-        let mut cache_parts: Vec<u128> = Vec::with_capacity(content.len() + 4);
+        let mut cache_parts: Vec<u128> = Vec::with_capacity(8);
         cache_parts.push(avail_w.to_bits() as u128);
         cache_parts.push(nbsp_rel.map(|n| n as u128 + 1).unwrap_or(0));
 
         // Resolve font + text params for each run.
         struct RunMeta {
+            /// The font, and its number among the session's.
             font: typst::text::Font,
+            font_index: usize,
             size_pt: f64,
             tracking_pt: f64,
             features: Vec<String>,
@@ -991,11 +966,11 @@ impl Gen<'_> {
             }
             let fams = {
                 let f = self.families(t);
-                if f.is_empty() { self.families(&self.doc.design.style("").text) } else { f }
+                if f.is_empty() { self.families(&self.names.base.style.text) } else { f }
             };
             let weight = t.weight.as_ref().map(crate::glyphs::weight_number).unwrap_or(400);
             let italic = t.italic.unwrap_or(false);
-            let font = crate::glyphs::pick(self.fonts, &fams, weight, italic)?;
+            let (font_index, font) = fams.iter().find_map(|f| self.fonts.find(f, weight, italic))?;
             let size_pt = t.size.map_or(base_size, |l| super::font_size(l).resolve(base_size, 0.0));
             let tracking_pt = t.tracking.map(|l| l.resolve(size_pt, 0.0)).unwrap_or(0.0);
             let mut features = t.features.clone().unwrap_or_default();
@@ -1015,13 +990,13 @@ impl Gen<'_> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Some(RunMeta { font, size_pt, tracking_pt, features, variations, case: t.case })
+            Some(RunMeta { font, font_index, size_pt, tracking_pt, features, variations, case: t.case })
         };
 
         let meta_hash = |m: &RunMeta| -> u128 {
             let var_bits: Vec<([u8; 4], u32)> = m.variations.iter().map(|&(t, v)| (t, v.to_bits())).collect();
             typst::utils::hash128(&(
-                m.font.info(),
+                m.font_index,
                 m.size_pt.to_bits(),
                 m.tracking_pt.to_bits(),
                 &m.features,
@@ -1034,6 +1009,14 @@ impl Gen<'_> {
         let base_meta_hash = meta_hash(&base_meta);
         let mut owned_runs: Vec<(Option<RunMeta>, &str, usize)> = Vec::new();
         let mut at = 0usize;
+        let content = match words {
+            Words::Text(s) => {
+                cache_parts.push(typst::utils::hash128(&("p", s, base_meta_hash)));
+                owned_runs.push((None, s, at));
+                &[]
+            }
+            Words::Runs(content) => content,
+        };
         for item in content {
             match item {
                 Inline::Plain(s) => {
@@ -1070,9 +1053,18 @@ impl Gen<'_> {
         }
 
         let cache_key = typst::utils::hash128(&cache_parts);
-        if let Some(&cached) = self.balance_cache.get(&cache_key) {
-            return cached;
+        let widths = self.widths.clone();
+        if let Some(&known) = widths.lock().expect("balanced widths").get(&cache_key) {
+            return known;
         }
+        let found = |width: Option<f64>| {
+            let mut widths = widths.lock().expect("balanced widths");
+            if widths.len() >= WIDTHS_KEPT {
+                widths.clear();
+            }
+            widths.insert(cache_key, width);
+            width
+        };
 
         // Build hard-lines split by `\n` and `Inline::Break`.
         let mut hard_lines: Vec<Vec<crate::glyphs::BalanceRun<'_>>> = vec![Vec::new()];
@@ -1103,16 +1095,14 @@ impl Gen<'_> {
                     Some(Case::Upper) => {
                         let up = part.to_uppercase();
                         if !nbsp_offsets.is_empty() && up.len() != part.len() {
-                            self.balance_cache.insert(cache_key, None);
-                            return None;
+                            return found(None);
                         }
                         up
                     }
                     Some(Case::Lower) => {
                         let lo = part.to_lowercase();
                         if !nbsp_offsets.is_empty() && lo.len() != part.len() {
-                            self.balance_cache.insert(cache_key, None);
-                            return None;
+                            return found(None);
                         }
                         lo
                     }
@@ -1131,14 +1121,12 @@ impl Gen<'_> {
             }
         }
 
-        let result = crate::glyphs::balanced_width(&hard_lines, avail_w);
-        self.balance_cache.insert(cache_key, result);
-        result
+        found(crate::glyphs::balanced_width(&hard_lines, avail_w))
     }
 
-    fn table(&mut self, t: &matenadar_model::block::Table, cx: &FlowCx, anchor: Option<&str>) {
-        let st = t.style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| cx.style.clone());
-        let hst = t.header_style.as_deref().map(|n| self.style_var(n)).unwrap_or_else(|| st.clone());
+    fn table(&mut self, t: &matenadar_model::block::Table, cx: &FlowCx) {
+        let st = self.styled_or(t.style.as_deref(), cx);
+        let hst = t.header_style.as_deref().map_or_else(|| st.clone(), |n| self.styled(n));
         let cols: Vec<String> = t
             .columns
             .iter()
@@ -1183,15 +1171,14 @@ impl Gen<'_> {
         let align = if aligns.is_empty() { format!("left + {v}") } else { format!("(x, y) => ({},).at(x, default: left) + {v}", aligns.join(", ")) };
         let row_gap = t.row_gap.map(|g| format!(", row-gutter: {}", g.typst())).unwrap_or_default();
         let inset = t.inset.as_ref().map(|i| insets(i, false)).unwrap_or_else(|| "(x: 4pt, y: 3pt)".into());
-        self.raw(&format!(
+        self.put(format_args!(
             "#block(width: 100%, breakable: {}, above: {}, below: {})[",
             t.breakable.unwrap_or(true),
             t.space_before.map(|l| l.typst()).unwrap_or_else(|| "0.8em".into()),
             t.space_after.map(|l| l.typst()).unwrap_or_else(|| "0.8em".into())
         ));
         self.label(t.id.as_deref());
-        let _ = anchor;
-        self.raw(&format!(
+        self.put(format_args!(
             "#table(columns: ({},), stroke: {stroke}, inset: {inset}, align: {align}{row_gap}, fill: (x, y) => if y < {hn} {{ {hf} }} else if calc.odd(y - {hn}) {{ {zf} }} else {{ none }}",
             cols.join(", ")
         ));
@@ -1216,7 +1203,7 @@ impl Gen<'_> {
                 .collect::<Vec<_>>()
         };
         if hn > 0 {
-            self.raw(&format!(", table.header(repeat: {}", t.repeat_header.unwrap_or(true)));
+            self.put(format_args!(", table.header(repeat: {}", t.repeat_header.unwrap_or(true)));
             for row in &t.header {
                 for (cell, hug) in row.iter().zip(row_hugs(row)) {
                     self.raw(", ");
@@ -1234,11 +1221,11 @@ impl Gen<'_> {
         self.raw(")]\n");
     }
 
-    fn cell(&mut self, cell: &Cell, st: &str, cx: &FlowCx, hug: bool) {
+    fn cell(&mut self, cell: &Cell, st: &Styled, cx: &FlowCx, hug: bool) {
         match cell {
             Cell::Text(t) => {
-                self.raw(&format!("mt-par({st}, first: true, w: auto)["));
-                self.inlines(None, &[Inline::Plain(t.clone())]);
+                self.put(format_args!("mt-par({st}, first: true, w: auto)["));
+                self.plain(None, 0, t);
                 self.raw("]");
             }
             Cell::Full(c) => {
@@ -1256,20 +1243,17 @@ impl Gen<'_> {
                     args.push(format!("align: {}", align_word(Some(a))));
                 }
                 let cst = match (&c.style, &c.set) {
-                    (None, None) => st.to_string(),
-                    (name, set) => {
-                        let base = name.clone().or_else(|| self.styles_by_var(st));
-                        self.style_with(base.as_deref().unwrap_or(""), set.as_ref())
-                    }
+                    (None, None) => st.clone(),
+                    (name, set) => self.styled_with(name.as_deref().or(st.name.as_deref()).unwrap_or(""), set.as_ref()),
                 };
-                self.raw(&format!("table.cell({})[", args.join(", ")));
+                self.put(format_args!("table.cell({})[", args.join(", ")));
                 if !c.blocks.is_empty() {
                     let outer = std::mem::replace(&mut self.hug, hug);
                     self.flow(&c.blocks, &cst, cx.scaled);
                     self.hug = outer;
                 } else {
                     let content = content_of(&c.text, &c.content);
-                    self.raw(&format!("#mt-par({cst}, first: true, w: auto)["));
+                    self.put(format_args!("#mt-par({cst}, first: true, w: auto)["));
                     self.inlines(None, &content);
                     self.raw("]");
                 }
@@ -1281,15 +1265,8 @@ impl Gen<'_> {
 
 /// The plain-text offset of the space before a paragraph's last word, so the
 /// last two words stay on one line.
-fn last_space(content: &[Inline]) -> Option<usize> {
-    let mut text = String::new();
-    for x in content {
-        match x {
-            Inline::Plain(s) => text.push_str(s),
-            Inline::Run(r) => text.push_str(&r.text),
-            _ => {}
-        }
-    }
+fn last_space(words: Words) -> Option<usize> {
+    let text = words.text();
     let end = text.trim_end().len();
     let word_start = text[..end].rfind(|c: char| c.is_whitespace())?;
     let before = text[..word_start].trim_end();
@@ -1314,9 +1291,4 @@ pub fn valign_word(v: Option<&str>) -> &'static str {
         Some("bottom") => "bottom",
         _ => "top",
     }
-}
-
-#[allow(dead_code)]
-fn _label_safe(id: &str) -> bool {
-    label_safe(id)
 }

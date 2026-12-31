@@ -17,6 +17,7 @@ const [wasm, ...fontFiles] = process.argv.slice(2);
 assert.ok(wasm && fontFiles.length, "usage: node.mjs MODULE.wasm FONT…");
 
 const mt = await Matenadar.load(readFileSync(wasm));
+mt.warmUp();
 for (const font of fontFiles) assert.ok(mt.addFont(readFileSync(font)) >= 1, "the font has a face");
 const family = mt.fonts()[0];
 mt.addFile("images/black.png", readFileSync(join(here, "../../matenadar-typst/tests/black.png")));
@@ -55,6 +56,12 @@ const doc = {
 const opened = mt.open(doc);
 assert.equal(opened.pages, 2);
 assert.deepEqual(opened.problems, []);
+
+// Warming up is for before a document: it leaves an open one alone.
+const laidOut = mt.fingerprint();
+const held = mt.memory();
+mt.warmUp();
+assert.deepEqual([mt.fingerprint(), mt.memory()], [laidOut, held]);
 
 const svg = mt.svg(1);
 assert.match(svg, /^<svg/);

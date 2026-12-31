@@ -196,86 +196,78 @@ pub fn blur_rgba_premul_clamp(rgba: &mut [u8], w: usize, h: usize, sigma: f32) {
     blur_rgba_premul_clamp_direct(&mut rgba[..len], w, h, sigma);
 }
 
+/// The mean of every `ds` by `ds` pixels, or of as many as the last row and column have.
 fn downsample_rgba_box(src: &[u8], w: usize, h: usize, ds: usize, sw: usize, sh: usize) -> Vec<u8> {
     let mut dst = vec![0u8; sw * sh * 4];
-    let stride = w * 4;
-    for sy in 0..sh {
-        let y0 = sy * ds;
-        let y1 = (y0 + ds).min(h);
-        for sx in 0..sw {
-            let x0 = sx * ds;
-            let x1 = (x0 + ds).min(w);
-            let mut sum = [0u32; 4];
-            let count = ((y1 - y0) * (x1 - x0)) as u32;
-            for y in y0..y1 {
-                let row = &src[y * stride..];
-                for x in x0..x1 {
-                    let o = x * 4;
-                    sum[0] += row[o] as u32;
-                    sum[1] += row[o + 1] as u32;
-                    sum[2] += row[o + 2] as u32;
-                    sum[3] += row[o + 3] as u32;
+    let mut columns = vec![0u16; w * 4];
+    for (sy, small) in dst.chunks_exact_mut(sw * 4).enumerate() {
+        let tall = ds.min(h - sy * ds);
+        columns.fill(0);
+        for row in src[sy * ds * w * 4..].chunks_exact(w * 4).take(tall) {
+            for (sum, &v) in columns.iter_mut().zip(row) {
+                *sum += v as u16;
+            }
+        }
+        for (px, cells) in small.as_chunks_mut::<4>().0.iter_mut().zip(columns.as_chunks::<4>().0.chunks(ds)) {
+            let count = (tall * cells.len()) as u32;
+            let mut sum = [count / 2; 4];
+            for cell in cells {
+                for (sum, &v) in sum.iter_mut().zip(cell) {
+                    *sum += v as u32;
                 }
             }
-            let half = count / 2;
-            let doff = (sy * sw + sx) * 4;
-            let a = ((sum[3] + half) / count) as u8;
-            dst[doff] = (((sum[0] + half) / count) as u8).min(a);
-            dst[doff + 1] = (((sum[1] + half) / count) as u8).min(a);
-            dst[doff + 2] = (((sum[2] + half) / count) as u8).min(a);
-            dst[doff + 3] = a;
+            let [r, g, b, a] = match count {
+                16 => sum.map(|v| (v >> 4) as u8),
+                4 => sum.map(|v| (v >> 2) as u8),
+                _ => sum.map(|v| (v / count) as u8),
+            };
+            *px = [r.min(a), g.min(a), b.min(a), a];
         }
     }
     dst
 }
 
+/// Spreads a picture made `ds` times smaller, by 2 or 4, back over `w` by `h` pixels, mixing
+/// each from the four around it. They have whole eighths of a part in it either way, so
+/// that whole numbers hold the sums as they are.
 fn upsample_rgba_bilinear(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], w: usize, h: usize, ds: usize) {
-    let inv_ds = 1.0f32 / (ds as f32);
-    let max_sx = (sw - 1) as f32;
-    let max_sy = (sh - 1) as f32;
-    let mut x_idx = Vec::with_capacity(w);
-    for x in 0..w {
-        let fx_all = ((x as f32 + 0.5) * inv_ds - 0.5).clamp(0.0, max_sx);
-        let x0 = fx_all.floor() as usize;
-        let x1 = (x0 + 1).min(sw - 1);
-        let fx = fx_all - x0 as f32;
-        x_idx.push((x0 * 4, x1 * 4, fx));
-    }
-    let s_stride = sw * 4;
-    let d_stride = w * 4;
-    for y in 0..h {
-        let fy_all = ((y as f32 + 0.5) * inv_ds - 0.5).clamp(0.0, max_sy);
-        let y0 = fy_all.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = fy_all - y0 as f32;
-        let inv_fy = 1.0 - fy;
-        let r0 = &src[y0 * s_stride..(y0 + 1) * s_stride];
-        let r1 = &src[y1 * s_stride..(y1 + 1) * s_stride];
-        let drow = &mut dst[y * d_stride..(y + 1) * d_stride];
-        for (x, &(o0, o1, fx)) in x_idx.iter().enumerate() {
-            let inv_fx = 1.0 - fx;
-            let w00 = inv_fx * inv_fy;
-            let w10 = fx * inv_fy;
-            let w01 = inv_fx * fy;
-            let w11 = fx * fy;
-            let a = (r0[o0 + 3] as f32 * w00 + r0[o1 + 3] as f32 * w10 + r1[o0 + 3] as f32 * w01 + r1[o1 + 3] as f32 * w11)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let r = (r0[o0] as f32 * w00 + r0[o1] as f32 * w10 + r1[o0] as f32 * w01 + r1[o1] as f32 * w11)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let g = (r0[o0 + 1] as f32 * w00 + r0[o1 + 1] as f32 * w10 + r1[o0 + 1] as f32 * w01 + r1[o1 + 1] as f32 * w11)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let b = (r0[o0 + 2] as f32 * w00 + r0[o1 + 2] as f32 * w10 + r1[o0 + 2] as f32 * w01 + r1[o1 + 2] as f32 * w11)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let doff = x * 4;
-            drow[doff] = r.min(a);
-            drow[doff + 1] = g.min(a);
-            drow[doff + 2] = b.min(a);
-            drow[doff + 3] = a;
+    debug_assert!(ds == 2 || ds == 4);
+    let stride = sw * 4;
+    // The two rows around, in eighths, and the last pixel twice.
+    let mut mixed = vec![[0u16; 4]; sw + 1];
+    for (y, row) in dst.chunks_exact_mut(w * 4).take(h).enumerate() {
+        let eighths = ((2 * y + 1) * 4 / ds).saturating_sub(4).min((sh - 1) * 8);
+        let (top, down) = (eighths / 8, (eighths % 8) as u16);
+        let above = &src[top * stride..][..stride];
+        let below = &src[(top + 1).min(sh - 1) * stride..][..stride];
+        for ((mixed, &a), &b) in mixed.as_flattened_mut().iter_mut().zip(above).zip(below) {
+            *mixed = a as u16 * (8 - down) + b as u16 * down;
         }
+        mixed[sw] = mixed[sw - 1];
+
+        let (first, rest) = row.split_at_mut((ds / 2).min(w) * 4);
+        for px in first.as_chunks_mut::<4>().0 {
+            *px = mixed[0].map(|v| ((v * 8 + 32) >> 6) as u8);
+        }
+        if ds == 2 { spread::<2, 8>(&mixed, rest) } else { spread::<4, 16>(&mixed, rest) }
+    }
+}
+
+/// `DS` pixels, of `BYTES` in all, between each two of `mixed`.
+fn spread<const DS: usize, const BYTES: usize>(mixed: &[[u16; 4]], row: &mut [u8]) {
+    let between = |left: &[u16; 4], right: &[u16; 4]| -> [u8; BYTES] {
+        std::array::from_fn(|i| {
+            let part = ((2 * (i / 4) + 1) * 4 / DS) as u16;
+            ((left[i % 4] * (8 - part) + right[i % 4] * part + 32) >> 6) as u8
+        })
+    };
+    let (whole, last) = row.as_chunks_mut::<BYTES>();
+    for ((out, left), right) in whole.iter_mut().zip(mixed).zip(&mixed[1..]) {
+        *out = between(left, right);
+    }
+    if !last.is_empty() {
+        let len = last.len();
+        last.copy_from_slice(&between(&mixed[whole.len()], &mixed[whole.len() + 1])[..len]);
     }
 }
 
@@ -700,6 +692,20 @@ pub fn typst_curve_to_skia_path(curve: &Curve) -> Option<tiny_skia::Path> {
 /// resolution (capped at 512 px along the longest axis for compact memory and
 /// PDF size), returning `(pixel_width, pixel_height, png_bytes)`.
 pub fn render_shadow_png(spec: &ShadowSpec) -> Option<(u32, u32, Vec<u8>)> {
+    let img = render_shadow(spec)?;
+    let (px_w, px_h) = img.dimensions();
+    let png = crate::tone::encode_fast_png(&img.into())?;
+    Some((px_w, px_h, png))
+}
+
+/// How many pixels wide and high `render_shadow` draws a shadow.
+pub(crate) fn shadow_size(spec: &ShadowSpec) -> Option<(u32, u32)> {
+    let (total_w, total_h, scale) = shadow_canvas(spec)?;
+    Some(((total_w * scale).ceil().max(1.0) as u32, (total_h * scale).ceil().max(1.0) as u32))
+}
+
+/// The points a shadow takes with its spread and padding, and how many pixels each is drawn with.
+fn shadow_canvas(spec: &ShadowSpec) -> Option<(f64, f64, f64)> {
     if !spec.w_pt.is_finite()
         || !spec.h_pt.is_finite()
         || !spec.spread_pt.is_finite()
@@ -721,10 +727,17 @@ pub fn render_shadow_png(spec: &ShadowSpec) -> Option<(u32, u32, Vec<u8>)> {
     let raw_scale = (3.0 / sigma_pt).clamp(1.0, 3.0);
     let max_dim = total_w.max(total_h);
     let cap_scale = 512.0 / max_dim;
-    let scale = raw_scale.min(cap_scale).max(0.25);
+    Some((total_w, total_h, raw_scale.min(cap_scale).max(0.25)))
+}
 
-    let px_w = (total_w * scale).ceil().max(1.0) as u32;
-    let px_h = (total_h * scale).ceil().max(1.0) as u32;
+/// The pixels of `render_shadow_png`.
+pub(crate) fn render_shadow(spec: &ShadowSpec) -> Option<image::RgbaImage> {
+    let (total_w, total_h, scale) = shadow_canvas(spec)?;
+    let (px_w, px_h) = shadow_size(spec)?;
+    let sw = (spec.w_pt + 2.0 * spec.spread_pt).max(0.5);
+    let sh = (spec.h_pt + 2.0 * spec.spread_pt).max(0.5);
+    let pad = spec.pad_pt.max(0.0);
+    let sigma_pt = (spec.blur_pt * 0.5).max(0.25);
     let sx = px_w as f64 / total_w;
     let sy = px_h as f64 / total_h;
 
@@ -837,9 +850,7 @@ pub fn render_shadow_png(spec: &ShadowSpec) -> Option<(u32, u32, Vec<u8>)> {
         dst[2] = cb;
         dst[3] = ((a as u32 * ca32 + 127) / 255) as u8;
     }
-    let img = image::RgbaImage::from_raw(px_w, px_h, raw)?;
-    let png = crate::tone::encode_fast_png(&image::DynamicImage::ImageRgba8(img))?;
-    Some((px_w, px_h, png))
+    image::RgbaImage::from_raw(px_w, px_h, raw)
 }
 
 #[cfg(test)]
@@ -924,6 +935,115 @@ mod tests {
         blur_rgba_premul_clamp(&mut rgba, w, h, 50.0);
         for px in rgba.chunks_exact(4) {
             assert_eq!(px, &[50, 100, 150, 255]);
+        }
+    }
+
+    /// How a small copy is made and spread, pixel by pixel.
+    fn plain_downsample(src: &[u8], w: usize, h: usize, ds: usize, sw: usize, sh: usize) -> Vec<u8> {
+        let mut dst = vec![0u8; sw * sh * 4];
+        let stride = w * 4;
+        for sy in 0..sh {
+            let y0 = sy * ds;
+            let y1 = (y0 + ds).min(h);
+            for sx in 0..sw {
+                let x0 = sx * ds;
+                let x1 = (x0 + ds).min(w);
+                let mut sum = [0u32; 4];
+                let count = ((y1 - y0) * (x1 - x0)) as u32;
+                for y in y0..y1 {
+                    let row = &src[y * stride..];
+                    for x in x0..x1 {
+                        let o = x * 4;
+                        sum[0] += row[o] as u32;
+                        sum[1] += row[o + 1] as u32;
+                        sum[2] += row[o + 2] as u32;
+                        sum[3] += row[o + 3] as u32;
+                    }
+                }
+                let half = count / 2;
+                let doff = (sy * sw + sx) * 4;
+                let a = ((sum[3] + half) / count) as u8;
+                dst[doff] = (((sum[0] + half) / count) as u8).min(a);
+                dst[doff + 1] = (((sum[1] + half) / count) as u8).min(a);
+                dst[doff + 2] = (((sum[2] + half) / count) as u8).min(a);
+                dst[doff + 3] = a;
+            }
+        }
+        dst
+    }
+
+    fn plain_upsample(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], w: usize, h: usize, ds: usize) {
+        let inv_ds = 1.0f32 / (ds as f32);
+        let max_sx = (sw - 1) as f32;
+        let max_sy = (sh - 1) as f32;
+        let mut x_idx = Vec::with_capacity(w);
+        for x in 0..w {
+            let fx_all = ((x as f32 + 0.5) * inv_ds - 0.5).clamp(0.0, max_sx);
+            let x0 = fx_all.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = fx_all - x0 as f32;
+            x_idx.push((x0 * 4, x1 * 4, fx));
+        }
+        let s_stride = sw * 4;
+        let d_stride = w * 4;
+        for y in 0..h {
+            let fy_all = ((y as f32 + 0.5) * inv_ds - 0.5).clamp(0.0, max_sy);
+            let y0 = fy_all.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = fy_all - y0 as f32;
+            let inv_fy = 1.0 - fy;
+            let r0 = &src[y0 * s_stride..(y0 + 1) * s_stride];
+            let r1 = &src[y1 * s_stride..(y1 + 1) * s_stride];
+            let drow = &mut dst[y * d_stride..(y + 1) * d_stride];
+            for (x, &(o0, o1, fx)) in x_idx.iter().enumerate() {
+                let inv_fx = 1.0 - fx;
+                let w00 = inv_fx * inv_fy;
+                let w10 = fx * inv_fy;
+                let w01 = inv_fx * fy;
+                let w11 = fx * fy;
+                let a = (r0[o0 + 3] as f32 * w00 + r0[o1 + 3] as f32 * w10 + r1[o0 + 3] as f32 * w01 + r1[o1 + 3] as f32 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let r = (r0[o0] as f32 * w00 + r0[o1] as f32 * w10 + r1[o0] as f32 * w01 + r1[o1] as f32 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = (r0[o0 + 1] as f32 * w00 + r0[o1 + 1] as f32 * w10 + r1[o0 + 1] as f32 * w01 + r1[o1 + 1] as f32 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (r0[o0 + 2] as f32 * w00 + r0[o1 + 2] as f32 * w10 + r1[o0 + 2] as f32 * w01 + r1[o1 + 2] as f32 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let doff = x * 4;
+                drow[doff] = r.min(a);
+                drow[doff + 1] = g.min(a);
+                drow[doff + 2] = b.min(a);
+                drow[doff + 3] = a;
+            }
+        }
+    }
+
+    #[test]
+    fn small_copies_are_made_and_spread_pixel_by_pixel() {
+        let mut seed = 5u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        for ds in [2, 4] {
+            for (w, h) in [(64, 64), (65, 67), (130, 71), (131, 66), (3, 5), (1, 1), (2, 9)] {
+                let mut picture = vec![0; w * h * 4];
+                for px in picture.as_chunks_mut::<4>().0 {
+                    let a = [0, 255, noise()][noise() as usize % 3];
+                    *px = [noise().min(a), noise().min(a), noise().min(a), a];
+                }
+                let (sw, sh) = (w.div_ceil(ds), h.div_ceil(ds));
+                let small = downsample_rgba_box(&picture, w, h, ds, sw, sh);
+                assert!(small == plain_downsample(&picture, w, h, ds, sw, sh), "{w}x{h} made {ds} times smaller");
+                let (mut ours, mut theirs) = (picture.clone(), picture.clone());
+                upsample_rgba_bilinear(&small, sw, sh, &mut ours, w, h, ds);
+                plain_upsample(&small, sw, sh, &mut theirs, w, h, ds);
+                assert!(ours == theirs, "spread over {w}x{h} from {ds} times smaller");
+            }
         }
     }
 

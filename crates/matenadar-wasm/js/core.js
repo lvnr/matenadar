@@ -10,22 +10,59 @@ function bytes(data) {
   return new Uint8Array(data);
 }
 
-const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 function toBase64(buf) {
+  if (typeof buf.toBase64 === "function") return buf.toBase64();
   let out = "";
-  for (let i = 0; i < buf.length; i += 3) {
-    const a = buf[i];
-    const b = i + 1 < buf.length ? buf[i + 1] : 0;
-    const c = i + 2 < buf.length ? buf[i + 2] : 0;
-    const n = (a << 16) | (b << 8) | c;
-    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63];
-    out += i + 1 < buf.length ? B64[(n >> 6) & 63] : "=";
-    out += i + 2 < buf.length ? B64[n & 63] : "=";
-  }
+  // In pieces of whole groups of three bytes, so that they join up.
+  const piece = 3 * 4096;
+  for (let i = 0; i < buf.length; i += piece) out += btoa(String.fromCharCode(...buf.subarray(i, i + piece)));
   return out;
 }
 
+/** Starts what it is given in order, at most `limit` at once, and gives a promise of each. */
+function queue(limit) {
+  const waiting = [];
+  let running = 0;
+  const next = () => {
+    if (running === limit || waiting.length === 0) return;
+    running++;
+    const { work, resolve, reject } = waiting.shift();
+    work().then(resolve, reject).finally(() => {
+      running--;
+      next();
+    });
+  };
+  return (work) => {
+    const result = new Promise((resolve, reject) => waiting.push({ work, resolve, reject }));
+    // Whoever waits for it hears of a failure; until then nobody has to.
+    result.catch(() => {});
+    next();
+    return result;
+  };
+}
+
+/** How many files are read at once. */
+const READS = 12;
+
 export function createMatenadar(io, defaultWasmUrl) {
+  // The bundled module is compiled once for as long as an engine uses it.
+  let compiled = null;
+  let compiling = null;
+
+  async function bundled() {
+    const module = compiled?.deref();
+    if (module) return module;
+    compiling ??= (async () => {
+      const loaded = await io.loadWasmBytes(undefined, defaultWasmUrl);
+      const module = await (loaded.response ? WebAssembly.compileStreaming(loaded.response) : WebAssembly.compile(loaded.bytes));
+      compiled = new WeakRef(module);
+      return module;
+    })().finally(() => {
+      compiling = null;
+    });
+    return compiling;
+  }
+
   return class Matenadar {
     #x;
 
@@ -35,7 +72,7 @@ export function createMatenadar(io, defaultWasmUrl) {
      * (or promise of one), bytes, or a compiled WebAssembly.Module.
      */
     static async load(source) {
-      const loaded = await io.loadWasmBytes(source, defaultWasmUrl);
+      const loaded = source == null ? { module: await bundled() } : await io.loadWasmBytes(source, defaultWasmUrl);
       let instance;
       if (loaded.module) {
         instance = await WebAssembly.instantiate(loaded.module, {});
@@ -52,6 +89,15 @@ export function createMatenadar(io, defaultWasmUrl) {
     }
 
     // ---- Loading ----
+
+    /**
+     * Readies the engine's code for the first document, by opening and drawing a small one
+     * of its own: some 50 ms well spent while fonts and pictures are on their way (a worker
+     * started by client.js does it by itself). Does nothing while a document is open.
+     */
+    warmUp() {
+      this.#x.mt_warm?.();
+    }
 
     /** The font folders and files a document needs, as it names them under its root. */
     assets(doc) {
@@ -100,9 +146,15 @@ export function createMatenadar(io, defaultWasmUrl) {
      * .otf, .ttf, .otc and .ttc found. Returns how many faces were added.
      */
     async addFonts(...sources) {
+      const read = queue(READS);
+      return this.#addEach(sources.flat().map((source) => read(async () => io.fontsAt(source, bytes))));
+    }
+
+    /** Adds fonts being read, in order. */
+    async #addEach(reads) {
       let faces = 0;
-      for (const source of sources.flat()) {
-        for (const data of await io.fontsAt(source, bytes)) faces += this.addFont(data);
+      for (const read of reads) {
+        for (const data of await read) faces += this.addFont(data);
       }
       return faces;
     }
@@ -115,25 +167,17 @@ export function createMatenadar(io, defaultWasmUrl) {
      */
     async openFrom(doc, { root = ".", fonts = [], check } = {}) {
       const { fonts: dirs, files } = this.assets(doc);
-      if (!io.isUrl(root)) for (const dir of dirs) await this.addFonts(await io.under(root, dir));
-      await this.addFonts(...fonts);
+      const read = queue(READS);
+      const folders = io.isUrl(root) ? [] : dirs.map((dir) => read(async () => io.fontsAt(await io.under(root, dir), bytes)));
+      const given = [...fonts].flat().map((source) => read(async () => io.fontsAt(source, bytes)));
+      const pictures = files.map((path) => read(async () => io.read(await io.under(root, path)).catch(() => null)));
+      await this.#addEach([...folders, ...given]);
       const missing = [];
-      const limit = 12;
-      let cursor = 0;
-      const results = new Array(files.length);
-      const workers = Array.from({ length: Math.min(limit, files.length) }, async () => {
-        while (cursor < files.length) {
-          const i = cursor++;
-          const path = files[i];
-          const data = await io.read(await io.under(root, path)).catch(() => null);
-          results[i] = { path, data };
-        }
+      const found = await Promise.all(pictures);
+      files.forEach((path, i) => {
+        if (found[i]) this.addFile(path, found[i]);
+        else missing.push(path);
       });
-      await Promise.all(workers);
-      for (const item of results) {
-        if (item.data) this.addFile(item.path, item.data);
-        else missing.push(item.path);
-      }
       return { ...this.open(doc, check), missing };
     }
 
@@ -442,12 +486,12 @@ export function createMatenadar(io, defaultWasmUrl) {
 
     #done(status, kind) {
       const ptr = this.#x.mt_result_ptr() >>> 0;
-      const out = new Uint8Array(this.#x.memory.buffer, ptr, this.#x.mt_result_len() >>> 0).slice();
+      const out = new Uint8Array(this.#x.memory.buffer, ptr, this.#x.mt_result_len() >>> 0);
+      // Text is read where it lies; bytes leave as a copy.
+      const result = status === 0 && kind === "bytes" ? out.slice() : decoder.decode(out);
       if (typeof this.#x.mt_clear_result === "function") this.#x.mt_clear_result();
-      if (status !== 0) throw new Error(decoder.decode(out));
-      if (kind === "bytes") return out;
-      const text = decoder.decode(out);
-      return kind === "text" ? text : JSON.parse(text);
+      if (status !== 0) throw new Error(result);
+      return kind === "json" ? JSON.parse(result) : result;
     }
   };
 }

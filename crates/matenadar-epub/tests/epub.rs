@@ -209,3 +209,55 @@ fn untitled_front_pages_have_no_entry_in_the_readers_contents() {
     }).expect("the half-title's file")).unwrap();
     assert!(first.contains("<title>The Whale Road</title>"), "{first}");
 }
+
+#[test]
+fn a_drawing_in_each_of_two_chapters_shows_as_itself() {
+    // Two drawings without ids, each the first thing in its chapter: until 0.7 the second showed the first.
+    let drawing = |kind: &str, fill: &str| json!({"type": "canvas", "h": 60, "elements": [{"type": kind, "x": 0, "y": 0, "w": 100, "h": 60, "fill": fill}]});
+    let doc = Document::from_json(
+        &json!({"matenadar": "1", "meta": {"title": "Two drawings", "lang": "en"},
+            "design": {"base": {"font": "Libertinus Serif"}, "masters": {"m": {"width": 300, "height": 400, "margins": {"top": 30, "bottom": 30, "inside": 30, "outside": 30}}}},
+            "content": [
+                {"type": "section", "id": "one", "master": "m", "title": "One", "flow": [drawing("rect", "#ff0000"), {"type": "p", "text": "First."}]},
+                {"type": "section", "id": "two", "master": "m", "title": "Two", "flow": [drawing("ellipse", "#0000ff"), {"type": "p", "text": "Second."}]}
+            ]})
+        .to_string(),
+    )
+    .unwrap();
+    let bytes = build(&doc, &paths(), &Options { dpi: 72.0, ..Options::default() }).expect("epub");
+    let text = xhtml_text(&bytes, "matenadar-drawings.epub");
+    if text.is_empty() {
+        return;
+    }
+    let colors: Vec<[u8; 3]> = text
+        .split("<img")
+        .skip(1)
+        .filter_map(|img| img.split("src=\"").nth(1)?.split('"').next())
+        .map(|src| {
+            let file = file_in(&bytes, "matenadar-drawings.epub", &format!("OEBPS/{src}")).expect("the drawing's file");
+            image::load_from_memory(&file).unwrap().to_rgb8().get_pixel(50, 30).0
+        })
+        .collect();
+    assert_eq!(colors, [[255, 0, 0], [0, 0, 255]], "{text}");
+}
+
+#[test]
+fn embedded_faces_stand_in_the_order_the_design_asks_for_them() {
+    // Until 0.7 they stood in the order the fonts lay in memory, another one every time.
+    let mut v: serde_json::Value = serde_json::from_str(&doc().to_json()).unwrap();
+    v["design"]["styles"]["code"] = json!({"font": "DejaVu Sans Mono"});
+    v["design"]["styles"]["formula"] = json!({"font": "New Computer Modern"});
+    let doc = Document::from_json(&v.to_string()).expect("document");
+    let bytes = build(&doc, &paths(), &Options { dpi: 72.0, embed_fonts: true, ..Options::default() }).expect("epub");
+    let Some(css) = file_in(&bytes, "matenadar-faces.epub", "OEBPS/style.css") else { return };
+    let css = String::from_utf8(css).unwrap();
+    for family in ["Libertinus Serif", "DejaVu Sans Mono", "New Computer Modern"] {
+        // The files are numbered as they are added.
+        let files: Vec<u32> = css
+            .split(&format!("@font-face {{ font-family: \"{family}\"; src: url(\"fonts/font"))
+            .skip(1)
+            .map(|rule| rule.split('.').next().unwrap().parse().unwrap())
+            .collect();
+        assert!(files.len() >= 3 && files.is_sorted(), "{family}: {files:?} in {css}");
+    }
+}

@@ -1,11 +1,49 @@
 //! Inline content: runs of text with their marks, notes, fields, page
 //! references, line breaks and inline images.
 
+use std::borrow::Cow;
+
 use matenadar_model::block::{Inline, Run};
 
-use super::escape::escape;
+use super::escape::{escape_into, with_breaks};
 use super::typ::str_lit;
 use super::{Gen, label_safe};
+
+/// What a paragraph says: its words alone, or runs of them.
+#[derive(Clone, Copy)]
+pub(super) enum Words<'a> {
+    Text(&'a str),
+    Runs(&'a [Inline]),
+}
+
+impl<'a> Words<'a> {
+    pub fn of(text: &'a Option<String>, content: &'a [Inline]) -> Self {
+        text.as_deref().map_or(Self::Runs(content), Self::Text)
+    }
+
+    /// The words, when nothing in them is styled.
+    pub fn plain(self) -> Option<&'a str> {
+        match self {
+            Self::Text(t) => Some(t),
+            Self::Runs([Inline::Plain(t)]) => Some(t),
+            Self::Runs(_) => None,
+        }
+    }
+
+    /// The words of all the runs together.
+    pub fn text(self) -> Cow<'a, str> {
+        let Self::Runs(runs) = self else { return self.plain().unwrap_or_default().into() };
+        let text = |x: &'a Inline| match x {
+            Inline::Plain(s) => s.as_str(),
+            Inline::Run(r) => &r.text,
+            _ => "",
+        };
+        match runs {
+            [one] => text(one).into(),
+            _ => runs.iter().map(text).collect::<String>().into(),
+        }
+    }
+}
 
 impl Gen<'_> {
     /// Writes inline content as Typst markup. `node` is the paragraph's id,
@@ -14,8 +52,16 @@ impl Gen<'_> {
         self.inlines_at(node, 0, content);
     }
 
-    /// Inline content whose words start at `base` of the node's words (a
-    /// paragraph of a text frame is the frame's words from there on).
+    /// Words that start at `base` of the node's words (a paragraph of a text
+    /// frame is the frame's words from there on).
+    pub(super) fn words_at(&mut self, node: Option<&str>, base: usize, words: Words) {
+        match words {
+            Words::Text(text) => self.plain(node, base, text),
+            Words::Runs(content) => self.inlines_at(node, base, content),
+        }
+    }
+
+    /// [`Gen::words_at`] for inline content.
     pub fn inlines_at(&mut self, node: Option<&str>, base: usize, content: &[Inline]) {
         let mut at = base;
         for (i, x) in content.iter().enumerate() {
@@ -47,28 +93,28 @@ impl Gen<'_> {
                     let format = f.format.as_deref().map(|x| format!(", format: {}", str_lit(x))).unwrap_or_default();
                     let expr = format!("context mt-field({}{format})", str_lit(&f.field));
                     match wrap {
-                        Some(w) => self.raw(&format!("#mt-span({w}, {expr})")),
-                        None => self.raw(&format!("#{expr}")),
+                        Some(w) => self.put(format_args!("#mt-span({w}, {expr})")),
+                        None => self.put(format_args!("#{expr}")),
                     }
                 }
                 Inline::Ref(r) => {
                     if let Some(part @ ("number" | "label")) = r.show.as_deref() {
-                        self.raw(&format!("#mt-fig-ref({}, {})", str_lit(&r.target), str_lit(part)));
+                        self.put(format_args!("#mt-fig-ref({}, {})", str_lit(&r.target), str_lit(part)));
                     } else if label_safe(&r.target) {
                         if r.show.as_deref() == Some("title") {
-                            self.raw(&format!(
+                            self.put(format_args!(
                                 "#context {{ let f = query(<{}>); if f.len() > 0 {{ f.first().value }} else {{ \"??\" }} }}",
                                 r.target
                             ));
                         } else {
-                            self.raw(&format!("#mt-page-of(<{}>)", r.target));
+                            self.put(format_args!("#mt-page-of(<{}>)", r.target));
                         }
                     } else {
                         self.raw("??");
                     }
                 }
                 Inline::Break(_) => self.raw("#linebreak()"),
-                Inline::Space(sp) => self.raw(&format!("#h({})", sp.space.typst())),
+                Inline::Space(sp) => self.put(format_args!("#h({})", sp.space.typst())),
                 Inline::Leader(l) => {
                     if l.leader.trim().is_empty() {
                         self.raw("#h(1fr)");
@@ -76,7 +122,7 @@ impl Gen<'_> {
                         let stroke = l.stroke.as_ref().map(|s| self.pal.stroke(s, false)).unwrap_or_else(|| "0.5pt".into());
                         let gap = l.gap.map(|g| g.typst()).unwrap_or_else(|| "0.3em".into());
                         let lift = l.lift.map(|g| g.typst()).unwrap_or_else(|| "0.3em".into());
-                        self.raw(&format!("#box(width: 1fr, inset: (x: {gap}), move(dy: -{lift}, line(length: 100%, stroke: {stroke})))"));
+                        self.put(format_args!("#box(width: 1fr, inset: (x: {gap}), move(dy: -{lift}, line(length: 100%, stroke: {stroke})))"));
                     } else {
                         let mark = format!("[{}]", super::escape::escape(&l.leader).0);
                         let mark = match &l.span {
@@ -85,7 +131,7 @@ impl Gen<'_> {
                         };
                         let gap = l.gap.map(|g| g.typst()).unwrap_or_else(|| "0.2em".into());
                         let justify = l.fixed != Some(true);
-                        self.raw(&format!("#box(width: 1fr, repeat(gap: {gap}, justify: {justify}, {mark}))"));
+                        self.put(format_args!("#box(width: 1fr, repeat(gap: {gap}, justify: {justify}, {mark}))"));
                     }
                 }
                 Inline::Image(img) => {
@@ -107,7 +153,7 @@ impl Gen<'_> {
                         _ => path,
                     };
                     match path {
-                        Some(p) => self.raw(&format!("#box(baseline: {baseline}, image({}, {}))", str_lit(&p), args.join(", "))),
+                        Some(p) => self.put(format_args!("#box(baseline: {baseline}, image({}, {}))", str_lit(&p), args.join(", "))),
                         None => self.raw("#box(width: 1em, height: 1em, fill: red)"),
                     }
                 }
@@ -143,25 +189,28 @@ impl Gen<'_> {
         if part.is_empty() {
             return;
         }
-        let (part, inserted) = if self.hyphenating && !self.hyphenation.is_empty() {
-            super::escape::with_breaks(part, &self.hyphenation)
+        let hyphenation = &self.names.hyphenation;
+        let (part, inserted) = if self.hyphenating && !hyphenation.is_empty() {
+            let (part, inserted) = with_breaks(part, hyphenation);
+            (Cow::Owned(part), inserted)
         } else {
-            (part.to_string(), Vec::new())
+            (Cow::Borrowed(part), Vec::new())
         };
-        let (escaped, mut escapes) = escape(&part);
-        if !inserted.is_empty() {
-            // Where the added characters landed after escaping: each byte
-            // moves right by the backslashes added before it.
-            let sources: Vec<usize> = escapes.iter().enumerate().map(|(i, e)| e - i).collect();
-            for q in inserted {
-                escapes.push(q + sources.partition_point(|&p| p < q));
+        let start = self.out.len();
+        let Some(node) = node.filter(|_| self.labels) else { return escape_into(&mut self.out, &part, |_| ()) };
+        let out = &mut self.out;
+        self.map.add_segment(node, offset, |escapes| {
+            let first = escapes.len();
+            escape_into(out, &part, |at| escapes.push(at - start));
+            if !inserted.is_empty() {
+                // Where the added characters landed after escaping: each byte
+                // moves right by the backslashes added before it.
+                let sources: Vec<usize> = escapes[first..].iter().enumerate().map(|(i, e)| e - i).collect();
+                escapes.extend(inserted.iter().map(|q| q + sources.partition_point(|p| p < q)));
+                escapes[first..].sort_unstable();
             }
-            escapes.sort_unstable();
-        }
-        match node {
-            Some(n) => self.text_segment(n, offset, &escaped, escapes),
-            None => self.raw(&escaped),
-        }
+            start..out.len()
+        });
     }
 
     /// The span dictionary for a run's character style and overrides, if any.
@@ -187,7 +236,7 @@ impl Gen<'_> {
     fn run(&mut self, node: Option<&str>, at: usize, r: &Run, glue: bool) {
         let mut closers = Vec::new();
         if let Some(w) = self.run_wrap(r.span.as_deref(), &r.set, r.em, r.strong) {
-            self.raw(&format!("#mt-span({w})["));
+            self.put(format_args!("#mt-span({w})["));
             closers.push("]");
         }
         if r.em {
@@ -207,7 +256,7 @@ impl Gen<'_> {
             closers.push("]");
         }
         if let Some(url) = &r.link {
-            self.raw(&format!("#link({})[", str_lit(url)));
+            self.put(format_args!("#link({})[", str_lit(url)));
             closers.push("]");
         }
         if r.nobreak {
@@ -260,7 +309,7 @@ impl Gen<'_> {
                     "box".into()
                 }
             };
-            self.raw(&format!("#{call}({})[", args.join(", ")));
+            self.put(format_args!("#{call}({})[", args.join(", ")));
             closers.push("]");
         }
         self.plain(node, at, &r.text);

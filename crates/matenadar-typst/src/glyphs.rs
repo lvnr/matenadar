@@ -2,10 +2,13 @@
 //! codes: things the compiler makes itself as SVG.
 
 use std::fmt::Write;
+use std::hash::{Hash, Hasher};
 
+use matenadar_model::units::{num, push_decimal};
+use typst::foundations::Bytes;
 use typst::text::Font;
 
-use crate::world::Fonts;
+use crate::world::{Fonts, virtual_name};
 
 /// Vertical metrics of a font in em: ascender above the baseline,
 /// descender below it (positive), as browsers read them.
@@ -82,6 +85,43 @@ pub struct LetterSpec<'a> {
     pub path: Option<&'a str>,
     /// How far along the path the text's start (or middle, or end) falls.
     pub start_pt: Option<f64>,
+}
+
+/// All of it shapes the drawing, so all of it counts.
+impl Hash for LetterSpec<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let LetterSpec { text, font, size_pt, tracking_pt, features, fill, stroke, line_height, align, width_pt, variations, path, start_pt } = self;
+        (text, font, features, fill, path).hash(state);
+        [size_pt, tracking_pt, line_height, align].map(|v| v.to_bits()).hash(state);
+        [width_pt, start_pt].map(|v| v.map(f64::to_bits)).hash(state);
+        stroke.map(|(color, w)| (color, w.to_bits())).hash(state);
+        variations.len().hash(state);
+        for (tag, v) in variations {
+            (tag, v.to_bits()).hash(state);
+        }
+    }
+}
+
+/// Lettering as a file, under the name of its contents.
+#[derive(Clone)]
+pub(crate) struct Drawing {
+    pub file: String,
+    pub svg: Bytes,
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub offset: (f64, f64),
+}
+
+/// `letter` with its fading, remembered while it is in use: a page with
+/// lettering is written again at every edit, seldom with other letters.
+#[comemo::memoize]
+pub(crate) fn drawing(spec: &LetterSpec, faded: Option<u64>) -> Result<Drawing, String> {
+    let Lettered { svg, width_pt, height_pt, offset } = letter(spec)?;
+    let svg = match faded {
+        Some(opacity) => svg_group(&svg, &format!(r#"opacity="{}""#, num(f64::from_bits(opacity)))),
+        None => svg,
+    };
+    Ok(Drawing { file: virtual_name("svg", svg.as_bytes()), svg: Bytes::new(svg.into_bytes()), width_pt, height_pt, offset })
 }
 
 pub fn letter(spec: &LetterSpec) -> Result<Lettered, String> {
@@ -284,34 +324,35 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
-    fn p(&mut self, x: f32, y: f32) -> (String, String) {
-        let u = self.u0 + x as f64 * self.s;
-        let v = self.v0 - y as f64 * self.s;
-        let (px, py) = (self.ox + u * self.cos - v * self.sin, self.oy + u * self.sin + v * self.cos);
-        self.bounds.add(px, py);
-        (round(px), round(py))
+    /// Writes a step of the path: its letter and its points.
+    fn step<const N: usize>(&mut self, letter: char, points: [(f32, f32); N]) {
+        let mut before = letter;
+        for (x, y) in points {
+            let u = self.u0 + x as f64 * self.s;
+            let v = self.v0 - y as f64 * self.s;
+            let (px, py) = (self.ox + u * self.cos - v * self.sin, self.oy + u * self.sin + v * self.cos);
+            self.bounds.add(px, py);
+            self.d.push(before);
+            push_rounded(self.d, px);
+            self.d.push(' ');
+            push_rounded(self.d, py);
+            before = ' ';
+        }
     }
 }
 
 impl ttf_parser::OutlineBuilder for Pen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
-        let (a, b) = self.p(x, y);
-        let _ = write!(self.d, "M{a} {b}");
+        self.step('M', [(x, y)]);
     }
     fn line_to(&mut self, x: f32, y: f32) {
-        let (a, b) = self.p(x, y);
-        let _ = write!(self.d, "L{a} {b}");
+        self.step('L', [(x, y)]);
     }
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        let (a, b) = self.p(x1, y1);
-        let (c, e) = self.p(x, y);
-        let _ = write!(self.d, "Q{a} {b} {c} {e}");
+        self.step('Q', [(x1, y1), (x, y)]);
     }
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        let (a, b) = self.p(x1, y1);
-        let (c, e) = self.p(x2, y2);
-        let (f, g) = self.p(x, y);
-        let _ = write!(self.d, "C{a} {b} {c} {e} {f} {g}");
+        self.step('C', [(x1, y1), (x2, y2), (x, y)]);
     }
     fn close(&mut self) {
         self.d.push('Z');
@@ -632,8 +673,19 @@ fn parse_hex(h: &str) -> Option<(u8, u8, u8)> {
 }
 
 fn round(v: f64) -> String {
-    let r = (v * 1000.0).round() / 1000.0;
-    if r == 0.0 { "0".into() } else { format!("{r}") }
+    let mut out = String::new();
+    push_rounded(&mut out, v);
+    out
+}
+
+/// Writes a number to three decimals.
+fn push_rounded(out: &mut String, v: f64) {
+    let steps = (v * 1000.0).round();
+    if steps.abs() < 1e15 {
+        push_decimal(out, steps as i64, 3);
+    } else {
+        let _ = write!(out, "{}", steps / 1000.0);
+    }
 }
 
 /// Basic raster image metadata parsed directly from file headers without pixel decoding.
@@ -1111,6 +1163,18 @@ pub fn balanced_width(hard_lines: &[Vec<BalanceRun<'_>>], avail_w: f64) -> Optio
         }
     }
     Some(avail_w.min(hi + 0.75))
+}
+
+/// The runs of a QR code as Typst writes a list of them, and the side in
+/// modules, remembered while they are in use.
+#[comemo::memoize]
+pub(crate) fn qr_list(data: &str, ecc: &str, quiet: u32) -> Result<(std::sync::Arc<str>, u32), String> {
+    let (runs, side) = qr_runs(data, ecc, quiet)?;
+    let mut list = String::with_capacity(runs.len() * 10);
+    for (i, (x, y, length)) in runs.iter().enumerate() {
+        let _ = write!(list, "{}({x},{y},{length})", if i > 0 { "," } else { "" });
+    }
+    Ok((list.into(), side))
 }
 
 /// A QR code as SVG, one unit per module, dark modules merged per row.

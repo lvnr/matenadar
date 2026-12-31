@@ -218,7 +218,7 @@ For agent loops and editors, `matenadar serve` keeps a document laid out in memo
 
 ## In the browser
 
-`scripts/wasm.sh` builds `dist/matenadar.wasm` (about 24 MB raw, ~7 MB with
+`scripts/wasm.sh` builds `dist/matenadar.wasm` (about 26 MB raw, ~7 MB with
 brotli, zero WASM imports) and stages `packages/wasm/` (`@matenadar/wasm`)
 with separate browser and Node entrypoints, a Web Worker, and a typed client.
 It lays out, edits and renders in the browser with undo, hit-testing,

@@ -97,7 +97,7 @@ impl Gen<'_> {
             };
             let svg = crate::lazy_images::placeholder_svg(&spec, spec_id);
             let svg_hash = typst::utils::hash128(&svg);
-            self.lazy_images.insert(svg_hash, spec);
+            self.extras.lazy_images.insert(svg_hash, spec);
             return self.file("svg", svg);
         }
         if let Some(m) = mask {
@@ -174,7 +174,7 @@ impl Gen<'_> {
             let dx = -nw * crop.x * scale - ox - from;
             let dy = -nh * crop.y * scale - oy;
             let (sw, sh) = (nw * scale, nh * scale);
-            self.raw(&format!(
+            self.put(format_args!(
                 "#place(top + left, dx: {}pt, dy: {}pt, box(width: {}pt, height: {}pt, clip: true, place(top + left, dx: {}pt, dy: {}pt, image({}, width: {}pt, height: {}pt, fit: \"stretch\"))))\n",
                 num(px_x),
                 num(px_y),
@@ -188,7 +188,7 @@ impl Gen<'_> {
             ));
             return;
         }
-        self.raw(&format!(
+        self.put(format_args!(
             "#place(top + left, dx: {}pt, dy: {}pt, mt-spread-part({p}, ({}, {}, {}, {}), ({}, {}), ({}pt, {}pt), {}pt, ({}pt, {}pt), (w, h) => image({p}, width: w, height: h, fit: \"stretch\")))\n",
             num(px_x),
             num(px_y),
@@ -217,7 +217,7 @@ impl Gen<'_> {
     /// figure by.
     pub fn figure_marker(&mut self, f: &Figure, number: &str, label: &str) {
         let caption = matenadar_model::figures::list_caption(f);
-        self.raw(&format!(
+        self.put(format_args!(
             "#metadata((id: {}, number: {}, label: {}, caption: {})) <mt-fig>",
             str_lit(f.id.as_deref().unwrap_or("")),
             str_lit(number),

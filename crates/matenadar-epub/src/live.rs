@@ -44,7 +44,7 @@ impl Faces {
         }
         let name = format!("mt-face-{}", self.names.len() + 1);
         let ext = if data.as_slice().starts_with(b"OTTO") { "otf" } else { "ttf" };
-        let href = assets.add(&format!("font:{key}"), "fonts/font", ext, data.as_slice().to_vec());
+        let href = assets.add(&format!("font:{key}"), "fonts/font", ext, data.clone());
         self.css.push_str(&format!("@font-face {{ font-family: \"{name}\"; src: url(\"{href}\"); }}\n"));
         self.names.insert(key, name.clone());
         name

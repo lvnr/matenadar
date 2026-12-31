@@ -23,6 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
 typst.workspace = true
+typst-eval.workspace = true
 typst-layout.workspace = true
 typst-pdf.workspace = true
 typst-svg.workspace = true
@@ -36,7 +37,14 @@ libm = "0.2"
 tiny-skia = "0.12.0"
 kurbo = "0.13.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64 = "0.22"
+kamadak-exif = "0.6"
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std", "rust-allocator"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 typst-kit = { workspace = true, features = ["scan-fonts"] }
+fontdb = { version = "0.23", default-features = false, features = ["memmap", "fontconfig"] }
 rayon.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+dirs = "6"

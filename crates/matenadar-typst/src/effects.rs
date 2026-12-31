@@ -116,6 +116,13 @@ pub fn apply(doc: PagedDocument, effects: &HashMap<u64, Effect>) -> PagedDocumen
     PagedDocument::new(pages.into_iter().collect(), doc.info().clone())
 }
 
+/// Applies `effects` to a part of a page that no other element is around.
+pub(crate) fn apply_to(frame: &mut Frame, effects: &HashMap<u64, Effect>) {
+    if !effects.is_empty() {
+        visit(frame, effects, Effect::new(1.0, false));
+    }
+}
+
 /// The effect key of a group's label (`mt-fx-<hex>`), if it is one of ours.
 pub fn key_of(frame_label: Option<typst::foundations::Label>) -> Option<u64> {
     let label = frame_label?;

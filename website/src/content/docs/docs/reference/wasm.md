@@ -9,7 +9,7 @@ description: The @matenadar/wasm package. Matenadar.load, openFrom, MatenadarCli
 npm install @matenadar/wasm
 ```
 
-The module, `matenadar.wasm`, is about 24 MB (7 MB with brotli) and has no imports and no file system of its own: you give it fonts and pictures as bytes, or let `openFrom` read them.
+The module, `matenadar.wasm`, is about 26 MB (7 MB with brotli) and has no imports and no file system of its own: you give it fonts and pictures as bytes, or let `openFrom` read them.
 
 ## Entry points
 
@@ -88,6 +88,8 @@ const mt = await MatenadarClient.start({
 
 It returns the client with every method of `Matenadar` as a promise, in call order. `call(method, args)` calls one by name; byte arguments (fonts, pictures) are transferred to the worker, not copied. `terminate()` stops the worker.
 
+While the page gets its first fonts, the worker readies the engine’s code: a short first document then opens in less than half the time. Where you run `Matenadar` without the client, `warmUp()` does the same.
+
 ### Fonts and files in a browser
 
 A browser can’t list folders, so ask the engine what a document needs and fetch it:
@@ -109,6 +111,7 @@ Lengths are points; positions are from the trim’s top-left corner, x to the ri
 
 | Method | Returns | |
 |---|---|---|
+| `warmUp()` | `void` | readies the engine’s code (some 50 ms) for when there is time before the first document, such as while its fonts are on their way; the client’s worker does it by itself |
 | `assets(doc)` | `{fonts: string[], files: string[]}` | the font folders and files a document needs, as it names them under its root |
 | `addFont(data)` | `number` | adds an OTF, TTF or collection; returns how many faces it holds |
 | `addFonts(...sources)` | `Promise<number>` | fonts from folders (Node), files, URLs or bytes |

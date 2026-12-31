@@ -2,6 +2,7 @@
 //! safe-area margins, spine gutter, image resolution, black-ink colour checks,
 //! missing glyphs, fallback fonts, widows and orphans).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
@@ -10,7 +11,8 @@ use typst::foundations::Label;
 use typst::introspection::Introspector;
 use typst::utils::PicoStr;
 
-use crate::inspect::{Item, Kind, Rect, items_on_opts};
+use crate::generate::NodeRange;
+use crate::inspect::{Rect, What, lacks_glyph, paints, visit};
 use crate::session::Session;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -90,7 +92,7 @@ pub fn spine_gutter(pages: usize) -> f64 {
 
 pub fn check(s: &Session, opts: &CheckOptions) -> Vec<Issue> {
     let mut out = document_issues(s);
-    let all = items_on_opts(s, 1..=s.layout().pages().len(), false);
+    let all: Vec<usize> = (1..=s.laid_out().len()).collect();
     out.extend(page_issues(s, opts, &all, None));
     out
 }
@@ -114,12 +116,12 @@ pub fn document_issues(s: &Session) -> Vec<Issue> {
 /// widow is known only from the page before.
 pub fn check_pages(s: &Session, opts: &CheckOptions, pages: &BTreeSet<usize>) -> Vec<Issue> {
     let around: BTreeSet<usize> = pages.iter().flat_map(|&p| [p.saturating_sub(1), p, p + 1]).filter(|&p| p > 0).collect();
-    page_issues(s, opts, &items_on_opts(s, around, false), Some(pages))
+    page_issues(s, opts, &around.into_iter().collect::<Vec<_>>(), Some(pages))
 }
 
-/// Issues found in `all` (items of some or every page), kept only for
-/// `keep` when given.
-fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTreeSet<usize>>) -> Vec<Issue> {
+/// Issues found on the pages `numbers` (some or all, in order), kept only
+/// for `keep` when given.
+fn page_issues(s: &Session, opts: &CheckOptions, numbers: &[usize], keep: Option<&BTreeSet<usize>>) -> Vec<Issue> {
     let mut out = Vec::new();
 
     // Frames whose text doesn't fit.
@@ -145,88 +147,93 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
         }
     }
 
-    let pages = s.layout().pages();
-    if !s.generated().overflows.is_empty() {
+    let pages = s.laid_out();
+    if !s.program().extras.overflows.is_empty() {
         for (i, p) in pages.iter().enumerate() {
             let page = i + 1;
             if keep.is_some_and(|k| !k.contains(&page)) {
                 continue;
             }
-            collect_overflows(&p.frame, page, &s.generated().overflows, &mut out);
+            collect_overflows(&p.frame, page, &s.program().extras.overflows, &mut out);
         }
     }
     let gutter = opts.gutter_pt.unwrap_or_else(|| spine_gutter(pages.len()));
-    let mut design_families: BTreeSet<String> = design_families(s);
-    let resolved: Vec<String> = design_families.iter().filter_map(|f| s.fonts().resolve(f)).map(|f| f.to_lowercase()).collect();
-    design_families.extend(resolved);
-    let mut fallback: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    let mut margin_hits: BTreeMap<(usize, String), usize> = BTreeMap::new();
-    let mut text_boxes: BTreeMap<usize, BTreeMap<String, Rect>> = BTreeMap::new();
+    let families = Families::of(s);
+    // The families met, and whether the document names them.
+    let mut named: HashMap<&str, bool> = HashMap::new();
+    let mut fallback: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    let mut margin_hits: BTreeMap<(usize, &str), usize> = BTreeMap::new();
+    let mut text_boxes: BTreeMap<usize, BTreeMap<&str, Rect>> = BTreeMap::new();
     // Lines per paragraph per page, for widows and orphans.
-    let mut lines: BTreeMap<String, BTreeMap<usize, BTreeSet<i64>>> = BTreeMap::new();
+    let mut lines: BTreeMap<&str, BTreeMap<usize, BTreeSet<i64>>> = BTreeMap::new();
 
-    for item in all {
-        let decorative = matches!(item.element, Some((_, "decorative")));
-        match &item.kind {
-            Kind::Text { text, family, missing, baseline, .. } => {
-                if *missing {
+    for &number in numbers {
+        // The line the last run was on: a line's runs follow each other.
+        let mut last_line: Option<(&str, i64)> = None;
+        visit(s, number, &mut |item| match item.what {
+            What::Text(text, baseline) => {
+                let family = text.font.info().family.as_str();
+                let (node, element) = item.node_and_element(s);
+                if lacks_glyph(text) {
                     out.push(Issue {
                         severity: Severity::Error,
                         code: "missing-glyph",
-                        page: Some(item.page),
-                        node: item.node.as_ref().map(|n| n.0.clone()),
-                        message: format!("no font has a glyph in \"{}\" ({family})", text.trim()),
+                        page: Some(number),
+                        node: node.map(|n| n.id.clone()),
+                        message: format!("no font has a glyph in \"{}\" ({family})", text.text.trim()),
                     });
                 }
-                if !design_families.contains(&family.to_lowercase()) {
-                    fallback.entry(family.clone()).or_default().insert(item.page);
+                if !*named.entry(family).or_insert_with(|| families.contain(&family.to_lowercase())) {
+                    fallback.entry(family).or_default().insert(number);
                 }
-                if !decorative && !text.trim().is_empty() {
-                    let page = &pages[item.page - 1];
+                if !element.is_some_and(|e| e.kind == "decorative") && !text.text.trim().is_empty() {
+                    let page = &pages[number - 1];
                     let (w, h) = (page.frame.width().to_pt(), page.frame.height().to_pt());
                     let r = item.rect;
                     let outside = if let Some(ins) = opts.safe_insets {
                         r.x0 < ins.left - 0.5 || r.x1 > w - ins.right + 0.5 || r.y0 < ins.top - 0.5 || r.y1 > h - ins.bottom + 0.5
                     } else {
-                        let recto = item.page % 2 == 1;
+                        let recto = number % 2 == 1;
                         let (left_min, right_min) = if recto { (gutter, opts.safe_pt) } else { (opts.safe_pt, gutter) };
                         r.x0 < left_min - 0.5 || r.x1 > w - right_min + 0.5 || r.y0 < opts.safe_pt - 0.5 || r.y1 > h - opts.safe_pt + 0.5
                     };
                     if outside {
                         // The element to move, or else the block that ran into the margin.
-                        let id = item.element.as_ref().or(item.node.as_ref()).map(|n| n.0.clone()).unwrap_or_default();
-                        *margin_hits.entry((item.page, id)).or_default() += 1;
+                        *margin_hits.entry((number, id_of(element.or(node)))).or_default() += 1;
                     }
                     if opts.check_overlaps
-                        && let Some((el_id, _)) = &item.element
-                        && !el_id.is_empty()
+                        && let Some(el) = element
+                        && !el.id.is_empty()
                     {
-                        text_boxes
-                            .entry(item.page)
-                            .or_default()
-                            .entry(el_id.clone())
-                            .and_modify(|existing| *existing = existing.join(r))
-                            .or_insert(r);
+                        text_boxes.entry(number).or_default().entry(&el.id).and_modify(|existing| *existing = existing.join(r)).or_insert(r);
                     }
                 }
-                if let Some((id, "p")) = &item.node {
-                    lines.entry(id.clone()).or_default().entry(item.page).or_default().insert((baseline * 10.0).round() as i64);
+                if let Some(n) = node
+                    && n.kind == "p"
+                {
+                    let line = (n.id.as_str(), (baseline * 10.0).round() as i64);
+                    if last_line != Some(line) {
+                        last_line = Some(line);
+                        lines.entry(line.0).or_default().entry(number).or_default().insert(line.1);
+                    }
                 }
             }
-            Kind::Image { px: Some((pw, ph)), w, h, .. } => {
-                let ppi = (*pw as f64 / (w / 72.0)).min(*ph as f64 / (h / 72.0));
-                if ppi + 0.5 < opts.min_ppi && *w > 1.0 && *h > 1.0 {
-                    out.push(Issue {
-                        severity: Severity::Error,
-                        code: "low-resolution",
-                        page: Some(item.page),
-                        node: item.node.as_ref().map(|n| n.0.clone()),
-                        message: format!("an image prints at {ppi:.0} ppi ({pw}×{ph} px over {:.2}×{:.2} in); {} needed", w / 72.0, h / 72.0, opts.min_ppi),
-                    });
+            What::Image { w, h, .. } => {
+                if let Some((pw, ph)) = item.pixels(s) {
+                    let ppi = (pw as f64 / (w / 72.0)).min(ph as f64 / (h / 72.0));
+                    if ppi + 0.5 < opts.min_ppi && w > 1.0 && h > 1.0 {
+                        out.push(Issue {
+                            severity: Severity::Error,
+                            code: "low-resolution",
+                            page: Some(number),
+                            node: item.node_and_element(s).0.map(|n| n.id.clone()),
+                            message: format!("an image prints at {ppi:.0} ppi ({pw}×{ph} px over {:.2}×{:.2} in); {} needed", w / 72.0, h / 72.0, opts.min_ppi),
+                        });
+                    }
                 }
             }
-            _ => {}
-        }
+            What::Shape(_) => {}
+        });
     }
     for ((page, id), n) in margin_hits {
         let message = if let Some(ins) = opts.safe_insets {
@@ -245,13 +252,13 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
             severity: Severity::Error,
             code: "text-in-margin",
             page: Some(page),
-            node: (!id.is_empty()).then(|| id.clone()),
+            node: (!id.is_empty()).then(|| id.to_string()),
             message,
         });
     }
     if opts.check_overlaps {
         for (page, boxes) in text_boxes {
-            let entries: Vec<(&String, &Rect)> = boxes.iter().collect();
+            let entries: Vec<(&str, Rect)> = boxes.into_iter().collect();
             for i in 0..entries.len() {
                 let (a_id, a) = entries[i];
                 for &(b_id, b) in &entries[i + 1..] {
@@ -262,7 +269,7 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
                             severity: Severity::Warning,
                             code: "overlap",
                             page: Some(page),
-                            node: Some(b_id.clone()),
+                            node: Some(b_id.to_string()),
                             message: format!("text elements \"{a_id}\" and \"{b_id}\" overlap"),
                         });
                     }
@@ -280,6 +287,9 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
         });
     }
     for (id, per_page) in lines {
+        if per_page.len() < 2 {
+            continue;
+        }
         let pages: Vec<(&usize, &BTreeSet<i64>)> = per_page.iter().collect();
         for pair in pages.windows(2) {
             let ((p0, l0), (p1, l1)) = (pair[0], pair[1]);
@@ -287,15 +297,15 @@ fn page_issues(s: &Session, opts: &CheckOptions, all: &[Item], keep: Option<&BTr
                 continue;
             }
             if l0.len() == 1 {
-                out.push(Issue { severity: Severity::Warning, code: "orphan", page: Some(*p0), node: Some(id.clone()), message: format!("{id} leaves one line at the foot of page {p0}") });
+                out.push(Issue { severity: Severity::Warning, code: "orphan", page: Some(*p0), node: Some(id.to_string()), message: format!("{id} leaves one line at the foot of page {p0}") });
             }
             if l1.len() == 1 {
-                out.push(Issue { severity: Severity::Warning, code: "widow", page: Some(*p1), node: Some(id.clone()), message: format!("{id} carries one line to the top of page {p1}") });
+                out.push(Issue { severity: Severity::Warning, code: "widow", page: Some(*p1), node: Some(id.to_string()), message: format!("{id} carries one line to the top of page {p1}") });
             }
         }
     }
     if opts.black_ink || s.document().black_ink() {
-        out.extend(colour_issues(s, all));
+        out.extend(colour_issues(s, numbers));
     }
     if let Some(keep) = keep {
         out.retain(|i| i.page.is_some_and(|p| keep.contains(&p)));
@@ -317,30 +327,37 @@ pub fn clear_cache() {
 
 /// On a black-ink interior, whatever is drawn in colour: a printer turns it
 /// to grey with tones nobody chose. One issue per element (or node) and page.
-fn colour_issues(s: &Session, all: &[Item]) -> Vec<Issue> {
-    let mut hits: BTreeMap<(usize, String), String> = BTreeMap::new();
-    for item in all {
-        let what = match &item.kind {
-            Kind::Text { fill, .. } => colour_of(fill).map(|c| format!("text in {c}")),
-            Kind::Shape { paints } => paints.iter().find_map(colour_of).map(|c| format!("a shape in {c}")),
-            Kind::Image { image, .. } => picture_colour(s, image)
-                .filter(crate::tone::Colour::is_colour)
-                .map(|c| format!("a colour picture ({:.0}% of it clearly in colour)", c.share * 100.0)),
-        };
-        if let Some(what) = what {
-            let id = item.element.as_ref().or(item.node.as_ref()).map(|n| n.0.clone()).unwrap_or_default();
-            hits.entry((item.page, id)).or_insert(what);
-        }
+fn colour_issues(s: &Session, numbers: &[usize]) -> Vec<Issue> {
+    let mut hits: BTreeMap<(usize, &str), String> = BTreeMap::new();
+    for &number in numbers {
+        visit(s, number, &mut |item| {
+            let what = match item.what {
+                What::Text(text, _) => colour_of(&text.fill).map(|c| format!("text in {c}")),
+                What::Shape(shape) => paints(shape).find_map(colour_of).map(|c| format!("a shape in {c}")),
+                What::Image { image, .. } => picture_colour(s, image)
+                    .filter(crate::tone::Colour::is_colour)
+                    .map(|c| format!("a colour picture ({:.0}% of it clearly in colour)", c.share * 100.0)),
+            };
+            if let Some(what) = what {
+                let (node, element) = item.node_and_element(s);
+                hits.entry((number, id_of(element.or(node)))).or_insert(what);
+            }
+        });
     }
     hits.into_iter()
         .map(|((page, id), what)| Issue {
             severity: Severity::Error,
             code: "color-in-black-ink",
             page: Some(page),
-            node: (!id.is_empty()).then(|| id.clone()),
+            node: (!id.is_empty()).then(|| id.to_string()),
             message: format!("{what} on a black-ink page; give pictures a grey filter (\"filter\": {{\"gray\": true}}) and set type and shapes in greys"),
         })
         .collect()
+}
+
+/// A node's id, or nothing.
+fn id_of(node: Option<&NodeRange>) -> &str {
+    node.map_or("", |n| &n.id)
 }
 
 /// A paint's colour as `#rrggbb` (or `"spot color <name>"`) when it is not
@@ -380,7 +397,7 @@ fn colour_of(p: &typst::visualize::Paint) -> Option<String> {
 fn picture_colour(s: &Session, image: &typst::visualize::Image) -> Option<crate::tone::Colour> {
     // Lazy raster placeholder: a grayscale filter mathematically produces 0% colour
     // without needing to decode a single pixel!
-    if let Some(spec) = crate::lazy_images::lookup(image, &s.generated().lazy_images) {
+    if let Some(spec) = crate::lazy_images::lookup(image, &s.program().extras.lazy_images) {
         if spec.filter.as_ref().is_some_and(|f| f.gray) {
             return Some(crate::tone::Colour { share: 0.0, mean: 0.0 });
         }
@@ -468,9 +485,56 @@ fn list(pages: &BTreeSet<usize>) -> String {
     if pages.len() > 12 { format!("{}…", v.join(", ")) } else { v.join(", ") }
 }
 
-fn design_families(s: &Session) -> BTreeSet<String> {
-    let doc = s.document();
-    let d = &doc.design;
+/// The font families a document names (lowercase), also by the names Typst
+/// knows them by. Nearly always the design names all that is met, so what
+/// the content sets itself is only read for a family the design doesn't name.
+struct Families<'a> {
+    s: &'a Session,
+    in_design: BTreeSet<String>,
+    in_content: OnceCell<BTreeSet<String>>,
+}
+
+impl<'a> Families<'a> {
+    fn of(s: &'a Session) -> Self {
+        let d = &s.document().design;
+        let mut out = BTreeSet::new();
+        for stack in d.fonts.values() {
+            out.extend(stack.families().into_iter().map(str::to_lowercase));
+        }
+        let found = stacks(d, |on_style, on_text| matenadar_model::walk::visit_design_styles(d, on_style, on_text));
+        out.extend(found);
+        Self { s, in_design: with_known_names(s, out), in_content: OnceCell::new() }
+    }
+
+    fn contain(&self, family: &str) -> bool {
+        self.in_design.contains(family) || self.in_content.get_or_init(|| self.read_content()).contains(family)
+    }
+
+    fn read_content(&self) -> BTreeSet<String> {
+        let doc = self.s.document();
+        let mut out = stacks(&doc.design, |on_style, on_text| matenadar_model::walk::visit_content_styles(doc, on_style, on_text));
+        // Component templates hold raw JSON; scan them if any exist.
+        for comp in doc.design.components.values() {
+            for v in comp.elements.iter().chain(comp.blocks.iter()) {
+                scan_component_fonts(v, &mut out);
+            }
+        }
+        with_known_names(self.s, out)
+    }
+}
+
+fn with_known_names(s: &Session, mut families: BTreeSet<String>) -> BTreeSet<String> {
+    let resolved: Vec<String> = families.iter().filter_map(|f| s.fonts().resolve(f)).map(|f| f.to_lowercase()).collect();
+    families.extend(resolved);
+    families
+}
+
+type OnStyle<'a, 'f> = &'f mut dyn FnMut(&'a matenadar_model::Style);
+type OnText<'a, 'f> = &'f mut dyn FnMut(&'a matenadar_model::style::TextStyle);
+
+/// The families of the font stacks a visit of styles meets, the design's
+/// named stacks expanded.
+fn stacks<'a>(d: &matenadar_model::style::Design, visit: impl FnOnce(OnStyle<'a, '_>, OnText<'a, '_>)) -> BTreeSet<String> {
     let out = std::cell::RefCell::new(BTreeSet::new());
     let add_stack = |f: &matenadar_model::style::FontStack| {
         let mut set = out.borrow_mut();
@@ -483,14 +547,7 @@ fn design_families(s: &Session) -> BTreeSet<String> {
             }
         }
     };
-    for stack in d.fonts.values() {
-        let mut set = out.borrow_mut();
-        for f in stack.families() {
-            set.insert(f.to_lowercase());
-        }
-    }
-    matenadar_model::walk::visit_styles(
-        doc,
+    visit(
         &mut |st| {
             if let Some(dc) = &st.drop_cap
                 && let Some(f) = &dc.font
@@ -504,43 +561,37 @@ fn design_families(s: &Session) -> BTreeSet<String> {
             }
         },
     );
-    let mut out = out.into_inner();
-    // Component templates hold raw JSON; scan them if any exist.
-    fn scan_component_fonts(v: &serde_json::Value, out: &mut BTreeSet<String>) {
-        match v {
-            serde_json::Value::Object(map) => {
-                for (k, child) in map {
-                    if k == "font" {
-                        match child {
-                            serde_json::Value::String(s) => {
-                                out.insert(s.to_lowercase());
-                            }
-                            serde_json::Value::Array(arr) => {
-                                for item in arr {
-                                    if let Some(s) = item.as_str() {
-                                        out.insert(s.to_lowercase());
-                                    }
+    out.into_inner()
+}
+
+fn scan_component_fonts(v: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map {
+                if k == "font" {
+                    match child {
+                        serde_json::Value::String(s) => {
+                            out.insert(s.to_lowercase());
+                        }
+                        serde_json::Value::Array(arr) => {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    out.insert(s.to_lowercase());
                                 }
                             }
-                            _ => {}
                         }
-                    } else {
-                        scan_component_fonts(child, out);
+                        _ => {}
                     }
+                } else {
+                    scan_component_fonts(child, out);
                 }
             }
-            serde_json::Value::Array(arr) => {
-                for item in arr {
-                    scan_component_fonts(item, out);
-                }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scan_component_fonts(item, out);
             }
-            _ => {}
         }
+        _ => {}
     }
-    for comp in doc.design.components.values() {
-        for v in comp.elements.iter().chain(comp.blocks.iter()) {
-            scan_component_fonts(v, &mut out);
-        }
-    }
-    out
 }

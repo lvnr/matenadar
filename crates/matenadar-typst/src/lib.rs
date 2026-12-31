@@ -8,15 +8,24 @@ pub mod blur;
 pub mod caret;
 pub mod chart;
 pub mod check;
+mod compile;
 pub mod composite;
 pub mod editor;
 pub mod effects;
+mod embed;
 pub mod generate;
 pub mod glyphs;
 pub mod inspect;
+pub mod jpeg;
 pub mod lazy_images;
+mod patch;
+mod png;
 pub mod resample;
+mod scale;
+#[cfg(not(target_arch = "wasm32"))]
+mod scan;
 pub mod session;
+mod svg;
 pub mod tone;
 pub mod world;
 

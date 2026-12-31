@@ -13,21 +13,24 @@ use typst::layout::{Abs, Frame, FrameItem, FrameKind, GroupItem, Point, Sides, S
 use typst::model::Document;
 use typst::syntax::Span;
 use typst::utils::Scalar;
-use typst::visualize::{
-    Color, Curve, ExchangeFormat, FillRule, Geometry, Image, Paint, RasterImage, Shape, SvgImage,
-};
+use typst::visualize::{Color, Curve, FillRule, Geometry, Image, Paint, Shape, SvgImage};
 use typst_layout::{Page, PagedDocument};
+use typst_render::RenderOptions;
 
 use crate::blur::{blur_rgba_premul_clamp, typst_curve_to_skia_path};
 use crate::effects::{Effect, has_compositing, key_of};
 use crate::inspect::fast_shape_bbox;
-use crate::tone::encode_fast_png;
+use crate::lazy_images::{BARE, for_pdf};
+
+/// Draws a page that has no compositing effects.
+type Draw<'a> = dyn Fn(&Page, &RenderOptions) -> sk::Pixmap + 'a;
 
 /// Shared read-only parameters carried through raster compositing recursion.
 #[derive(Clone, Copy)]
 struct RenderCtx<'a> {
     effects: &'a HashMap<u64, Effect>,
     pixel_per_pt: f32,
+    draw: &'a Draw<'a>,
 }
 
 /// Nearest ancestor hard-frame container (used by Typst for `relative: "parent"` gradients).
@@ -139,13 +142,20 @@ impl BoundsPt {
 /// applying blend modes, isolated group opacity, and Gaussian backdrop blur.
 ///
 /// Pages with no compositing effects delegate directly to `typst_render::render`.
-pub fn render_page(
+pub fn render_page(page: &Page, opts: &RenderOptions, effects: &HashMap<u64, Effect>) -> sk::Pixmap {
+    render_page_with(page, opts, effects, &typst_render::render)
+}
+
+/// `render_page`, where `draw` draws all that has no effects: the page itself, or
+/// each run of items between its effects, which makes a small page of its own.
+pub(crate) fn render_page_with(
     page: &Page,
-    opts: &typst_render::RenderOptions,
+    opts: &RenderOptions,
     effects: &HashMap<u64, Effect>,
+    draw: &Draw<'_>,
 ) -> sk::Pixmap {
     if !has_compositing(&page.frame, effects) {
-        return typst_render::render(page, opts);
+        return draw(page, opts);
     }
 
     let bleed = if opts.render_bleed { page.bleed } else { Sides::default() };
@@ -155,7 +165,7 @@ pub fn render_page(
     let mut canvas = init_page_canvas(page, opts, size, pixel_per_pt);
     let root_ts = Transform::translate(bleed.left, bleed.top);
     let root_container = Container { size, ts: Transform::identity() };
-    let ctx = RenderCtx { effects, pixel_per_pt };
+    let ctx = RenderCtx { effects, pixel_per_pt, draw };
 
     composite_frame(&mut canvas, &page.frame, root_ts, root_container, None, ctx);
     canvas
@@ -163,7 +173,7 @@ pub fn render_page(
 
 fn init_page_canvas(
     page: &Page,
-    opts: &typst_render::RenderOptions,
+    opts: &RenderOptions,
     size: Size,
     pixel_per_pt: f32,
 ) -> sk::Pixmap {
@@ -318,11 +328,7 @@ fn composite_group_content(
         ts: off_shift.pre_concat(group_container.ts),
     };
 
-    let paint = sk::PixmapPaint {
-        opacity,
-        blend_mode: to_sk_blend(eff.blend),
-        quality: sk::FilterQuality::Nearest,
-    };
+    let blend = to_sk_blend(eff.blend);
 
     // Fast path for leaf composited groups (no nested blend/isolate/backdrop_blur
     // descendants): render once directly with `typst_render` and blend straight onto
@@ -365,19 +371,12 @@ fn composite_group_content(
             supplement: Content::empty(),
             number: 1,
         };
-        let mini_opts = typst_render::RenderOptions {
+        let mini_opts = RenderOptions {
             pixel_per_pt: Scalar::new(ppp),
             render_bleed: false,
         };
-        let rendered = typst_render::render(&mini_page, &mini_opts);
-        canvas.draw_pixmap(
-            bx0,
-            by0,
-            rendered.as_ref(),
-            &paint,
-            sk::Transform::identity(),
-            active_mask,
-        );
+        let rendered = (ctx.draw)(&mini_page, &mini_opts);
+        lay_over(canvas, (bx0, by0), &rendered, opacity, blend, active_mask);
         return;
     }
 
@@ -397,14 +396,7 @@ fn composite_group_content(
         ctx,
     );
 
-    canvas.draw_pixmap(
-        bx0,
-        by0,
-        offscreen.as_ref(),
-        &paint,
-        sk::Transform::identity(),
-        active_mask,
-    );
+    lay_over(canvas, (bx0, by0), &offscreen, opacity, blend, active_mask);
 }
 
 fn flush_batch(
@@ -482,19 +474,88 @@ fn flush_batch(
         supplement: Content::empty(),
         number: 1,
     };
-    let mini_opts = typst_render::RenderOptions {
+    let mini_opts = RenderOptions {
         pixel_per_pt: Scalar::new(ppp),
         render_bleed: false,
     };
-    let rendered = typst_render::render(&mini_page, &mini_opts);
-    canvas.draw_pixmap(
-        bx0,
-        by0,
-        rendered.as_ref(),
-        &sk::PixmapPaint::default(),
-        sk::Transform::identity(),
-        active_mask,
-    );
+    let rendered = (ctx.draw)(&mini_page, &mini_opts);
+    lay_over(canvas, (bx0, by0), &rendered, 1.0, sk::BlendMode::SourceOver, active_mask);
+}
+
+/// Lays `layer` over `canvas`, within it, with its corner at `(x, y)`: what
+/// `Pixmap::draw_pixmap` does, to the last bit. Most of a layer is empty or
+/// opaque, which takes no mixing.
+fn lay_over(
+    canvas: &mut sk::Pixmap,
+    (x, y): (i32, i32),
+    layer: &sk::Pixmap,
+    opacity: f32,
+    blend_mode: sk::BlendMode,
+    mask: Option<&sk::Mask>,
+) {
+    if blend_mode != sk::BlendMode::SourceOver {
+        let paint = sk::PixmapPaint { opacity, blend_mode, quality: sk::FilterQuality::Nearest };
+        canvas.draw_pixmap(x, y, layer.as_ref(), &paint, sk::Transform::identity(), mask);
+        return;
+    }
+    let (across, width) = (canvas.width() as usize, layer.width() as usize);
+    for (row, over) in layer.data().chunks_exact(width * 4).enumerate() {
+        let start = (y as usize + row) * across + x as usize;
+        let under = &mut canvas.data_mut()[start * 4..][..width * 4];
+        let mask = mask.map(|mask| &mask.data()[start..][..width]);
+        for (i, (under, over)) in under.chunks_mut(BLOCK * 4).zip(over.chunks(BLOCK * 4)).enumerate() {
+            let mask = mask.map(|mask| filled(&mask[i * BLOCK..]));
+            if let (Ok(under), Ok(over)) = (<&mut [u8; BLOCK * 4]>::try_from(&mut *under), over.try_into()) {
+                lay_block(under, over, opacity, mask);
+            } else {
+                let mut mixed = filled(under);
+                lay_block(&mut mixed, &filled(over), opacity, mask);
+                under.copy_from_slice(&mixed[..under.len()]);
+            }
+        }
+    }
+}
+
+/// How many pixels `lay_over` looks at together.
+const BLOCK: usize = 16;
+
+/// The first `N` values, zeros after the last.
+fn filled<const N: usize>(values: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    let len = values.len().min(N);
+    out[..len].copy_from_slice(&values[..len]);
+    out
+}
+
+#[inline(always)]
+fn lay_block(under: &mut [u8; BLOCK * 4], over: &[u8; BLOCK * 4], opacity: f32, mask: Option<[u8; BLOCK]>) {
+    let pixels = over.as_chunks::<4>().0.iter().map(|px| u32::from_le_bytes(*px));
+    let (any, all) = pixels.fold((0, u32::MAX), |(any, all), px| (any | px, all & px));
+    if any == 0 || mask.is_some_and(|mask| mask == [0; BLOCK]) {
+        return;
+    }
+    if all >> 24 == 255 && opacity == 1.0 && mask.is_none_or(|mask| mask == [255; BLOCK]) {
+        *under = *over;
+        return;
+    }
+    mix_block(under, over, opacity, &mask.unwrap_or([255; BLOCK]));
+}
+
+/// The steps of `tiny_skia`'s pipeline, in its order, for the same roundings.
+#[inline(never)]
+fn mix_block(under: &mut [u8; BLOCK * 4], over: &[u8; BLOCK * 4], opacity: f32, mask: &[u8; BLOCK]) {
+    const UNIT: f32 = 1.0 / 255.0;
+    for i in 0..BLOCK {
+        let cover = mask[i] as f32 / 255.0;
+        let part = |channel: usize| over[4 * i + channel] as f32 * UNIT * opacity * cover;
+        let rest = 1.0 - part(3);
+        for channel in 0..4 {
+            let below = &mut under[4 * i + channel];
+            let mixed = (*below as f32 * UNIT * rest + part(channel)).clamp(0.0, 1.0);
+            // Added to 1.5 * 2^23, a number is rounded to a whole one, half to even.
+            *below = (mixed * 255.0 + 12_582_912.0).to_bits() as u8;
+        }
+    }
 }
 
 /// Blurs the canvas region behind `backdrop_curve` (in local group coords) and writes
@@ -651,10 +712,10 @@ pub fn svg_page(
     effects: &HashMap<u64, Effect>,
 ) -> String {
     if !has_compositing(&page.frame, effects) {
-        return typst_svg::svg(page, opts);
+        return crate::svg::svg(page, opts);
     }
 
-    let mut svg = typst_svg::svg(page, opts);
+    let mut svg = crate::svg::svg(page, opts);
     let mut keys = Vec::new();
     collect_compositing_keys(&page.frame, effects, &mut keys);
     keys.sort_unstable();
@@ -766,14 +827,14 @@ pub fn prepare_document_for_pdf(
             let capped_dpi = (1600.0 * 72.0 / max_pt) as f32;
             let dpi = base_dpi.min(capped_dpi).max(72.0);
             let pixel_per_pt = dpi / 72.0;
-            let render_opts = typst_render::RenderOptions {
+            let render_opts = RenderOptions {
                 pixel_per_pt: Scalar::new(pixel_per_pt as f64),
                 render_bleed: true,
             };
             let mut backdrop_canvas = init_page_canvas(page, &render_opts, size, pixel_per_pt);
             let root_ts = Transform::translate(bleed.left, bleed.top);
             let root_container = Container { size, ts: Transform::identity() };
-            let ctx = RenderCtx { effects, pixel_per_pt };
+            let ctx = RenderCtx { effects, pixel_per_pt, draw: &typst_render::render };
             splice_backdrop_blurs(
                 &mut page.frame,
                 &mut backdrop_canvas,
@@ -1026,25 +1087,13 @@ fn splice_composited_group_children(
     );
 
     if opacity > 0.0 {
-        let paint = sk::PixmapPaint {
-            opacity,
-            blend_mode: to_sk_blend(eff.blend),
-            quality: sk::FilterQuality::Nearest,
-        };
-        canvas.draw_pixmap(
-            bx0,
-            by0,
-            offscreen.as_ref(),
-            &paint,
-            sk::Transform::identity(),
-            active_mask,
-        );
+        lay_over(canvas, (bx0, by0), &offscreen, opacity, to_sk_blend(eff.blend), active_mask);
     }
 
     sub_changed
 }
 
-/// Encodes `crop` as a fast PNG and wraps it in a `GroupItem` positioned and vector-clipped
+/// Makes a picture of `crop` and wraps it in a `GroupItem` positioned and vector-clipped
 /// in `g`'s local coordinate space so it aligns pixel-accurately behind `g` (even under
 /// rotation, skew, scale, or bleed offsets).
 fn build_pdf_backdrop_group(
@@ -1072,9 +1121,7 @@ fn build_pdf_backdrop_group(
         image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(tw, th, straight)?)
     };
 
-    let png_bytes = encode_fast_png(&dyn_img)?;
-    let raster = RasterImage::new(Bytes::new(png_bytes), ExchangeFormat::Png, Smart::Auto).ok()?;
-    let img = Image::new(raster, None, Smart::Auto);
+    let img = Image::new(for_pdf(dyn_img, Smart::Auto, BARE)?, None, Smart::Auto);
 
     let ppp = pixel_per_pt as f64;
     let origin_canvas = Point::new(Abs::pt(crop.x0 as f64 / ppp), Abs::pt(crop.y0 as f64 / ppp));
@@ -1187,7 +1234,7 @@ fn group_frame_to_svg_frame(g: &GroupItem, eff: &Effect) -> Option<Frame> {
         supplement: Content::empty(),
         number: 1,
     };
-    let raw_svg = typst_svg::svg(&mini_page, &typst_svg::SvgOptions::default());
+    let raw_svg = crate::svg::svg(&mini_page, &typst_svg::SvgOptions::default());
 
     let attrs = svg_effect_attrs(eff, false);
     let wrapped_svg = if attrs.is_empty() {
@@ -1502,5 +1549,80 @@ fn fmt_num(v: f64) -> String {
         "0".to_string()
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A number that looks random, from 0 to 255.
+    fn noise(seed: &mut u32) -> u8 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 24) as u8
+    }
+
+    fn pixmap(w: u32, h: u32, mut pixel: impl FnMut(usize) -> [u8; 4]) -> sk::Pixmap {
+        let mut out = sk::Pixmap::new(w, h).unwrap();
+        for (i, px) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = pixel(i);
+        }
+        out
+    }
+
+    #[track_caller]
+    fn lays_as_tiny_skia_does(canvas: &sk::Pixmap, at: (i32, i32), layer: &sk::Pixmap, opacity: f32, mask: Option<&sk::Mask>) {
+        let (mut ours, mut theirs) = (canvas.clone(), canvas.clone());
+        lay_over(&mut ours, at, layer, opacity, sk::BlendMode::SourceOver, mask);
+        let paint = sk::PixmapPaint { opacity, ..Default::default() };
+        theirs.draw_pixmap(at.0, at.1, layer.as_ref(), &paint, sk::Transform::identity(), mask);
+        assert!(ours == theirs, "a layer of {}x{} at {at:?}, opacity {opacity}, masked: {}", layer.width(), layer.height(), mask.is_some());
+        assert!(ours != *canvas, "nothing was drawn");
+    }
+
+    #[test]
+    fn every_colour_mixes_as_tiny_skia_has_it() {
+        // Each value under each other value, at every fifth alpha.
+        let canvas = pixmap(256, 256 * 52, |i| [i as u8, !(i as u8), (i as u8).rotate_left(3), 255]);
+        let layer = pixmap(256, 256 * 52, |i| {
+            let over = (i >> 8) as u8;
+            [over, !over, over.rotate_left(3), (i >> 16) as u8 * 5]
+        });
+        lays_as_tiny_skia_does(&canvas, (0, 0), &layer, 1.0, None);
+        lays_as_tiny_skia_does(&canvas, (0, 0), &layer, 0.35, None);
+    }
+
+    #[test]
+    fn a_layer_is_laid_where_and_as_thick_as_it_should_be() {
+        let mut seed = 1;
+        let canvas = pixmap(90, 40, |_| std::array::from_fn(|_| noise(&mut seed)));
+        let mut seed = 2;
+        // Runs of empty and of opaque pixels among the mixed.
+        let layer = pixmap(71, 30, |i| match i / 37 % 3 {
+            0 => [0; 4],
+            1 => [noise(&mut seed), noise(&mut seed), noise(&mut seed), 255],
+            _ => {
+                let alpha = noise(&mut seed);
+                [noise(&mut seed), noise(&mut seed), noise(&mut seed)].map(|c| (c as u32 * alpha as u32 / 255) as u8).into_iter().chain([alpha]).collect::<Vec<_>>().try_into().unwrap()
+            }
+        });
+        let mut mask = sk::Mask::new(90, 40).unwrap();
+        for (i, m) in mask.data_mut().iter_mut().enumerate() {
+            *m = match i / 29 % 3 {
+                0 => 0,
+                1 => 255,
+                _ => noise(&mut seed),
+            };
+        }
+        for at in [(0, 0), (19, 10), (3, 7)] {
+            for opacity in [1.0, 0.999, 0.5, 0.1] {
+                lays_as_tiny_skia_does(&canvas, at, &layer, opacity, None);
+                lays_as_tiny_skia_does(&canvas, at, &layer, opacity, Some(&mask));
+            }
+        }
+        // Wider than `tiny_skia` draws at once.
+        let canvas = pixmap(8300, 3, |i| [i as u8, (i >> 8) as u8, 7, 255]);
+        let layer = pixmap(8290, 2, |i| [(i % 90) as u8, 3, 80, 90]);
+        lays_as_tiny_skia_does(&canvas, (9, 1), &layer, 1.0, None);
     }
 }

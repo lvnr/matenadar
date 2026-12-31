@@ -74,9 +74,51 @@ impl Length {
     }
 }
 
+/// Writes `steps` times 10 to the power of minus `places`, with no zeros
+/// that say nothing. For what a float holds exactly (up to 15 digits), these
+/// are the digits it prints with, in a tenth of the time.
+pub fn push_decimal(out: &mut String, steps: i64, mut places: u32) {
+    let unit = 10u64.pow(places);
+    let (mut whole, mut part) = (steps.unsigned_abs() / unit, steps.unsigned_abs() % unit);
+    let mut digits = [0; 42];
+    let mut at = digits.len();
+    let mut put = |digit: u8| {
+        at -= 1;
+        digits[at] = digit;
+    };
+    if part > 0 {
+        while part.is_multiple_of(10) {
+            part /= 10;
+            places -= 1;
+        }
+        for _ in 0..places {
+            put(b'0' + (part % 10) as u8);
+            part /= 10;
+        }
+        put(b'.');
+    }
+    loop {
+        put(b'0' + (whole % 10) as u8);
+        whole /= 10;
+        if whole == 0 {
+            break;
+        }
+    }
+    if steps < 0 {
+        put(b'-');
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("digits"));
+}
+
 /// A number without a trailing `.0` and without float noise.
 pub fn num(v: f64) -> String {
-    let r = (v * 10_000.0).round() / 10_000.0;
+    let steps = (v * 10_000.0).round();
+    if steps.abs() < 1e15 {
+        let mut out = String::new();
+        push_decimal(&mut out, steps as i64, 4);
+        return out;
+    }
+    let r = steps / 10_000.0;
     let r = if r == 0.0 { 0.0 } else { r };
     if r.fract() == 0.0 { format!("{}", r as i64) } else { format!("{r}") }
 }
@@ -280,6 +322,33 @@ mod tests {
         assert!((Length::parse("25.4mm").unwrap().pt().unwrap() - 72.0).abs() < 1e-9);
         assert!(Length::parse("3 furlongs").is_err());
         assert!(Length::parse("pt").is_err());
+    }
+
+    #[test]
+    fn numbers_print_as_floats_do() {
+        let by_float = |v: f64, unit: f64| {
+            let r = (v * unit).round() / unit;
+            if r == 0.0 { "0".to_string() } else { format!("{r}") }
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut values = vec![0.0, -0.0, 1.0, -1.0, 0.5, 0.00005, -0.00004, 0.1, 12.3456, 12.34565, 100.0, 1e10, 99_999_999_999.999_9, -99_999_999_999.999_9, 0.3, 1.0 / 3.0];
+        for scale in [1e-3, 1.0, 1e3, 1e6, 1e10] {
+            for _ in 0..4000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                values.push((seed as f64 / u64::MAX as f64 - 0.5) * scale);
+            }
+        }
+        for v in values {
+            assert_eq!(num(v), by_float(v, 10_000.0), "{v}");
+            let mut short = String::new();
+            push_decimal(&mut short, (v * 1000.0).round() as i64, 3);
+            assert_eq!(short, by_float(v, 1000.0), "{v}");
+        }
+        assert_eq!(num(1e17), "100000000000000000");
+        assert_eq!(num(f64::NAN), "NaN");
+        assert_eq!(num(f64::INFINITY), "inf");
     }
 
     #[test]

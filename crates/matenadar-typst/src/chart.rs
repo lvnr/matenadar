@@ -289,7 +289,7 @@ fn render_cartesian(
         .map(|&t| format_value(t, spec.value_prefix.as_deref(), spec.value_suffix.as_deref()).chars().count())
         .max()
         .unwrap_or(2);
-    let left = (max_tick_chars as f64 * 4.6 + 8.0).clamp(24.0, w * 0.28);
+    let left = (max_tick_chars as f64 * 4.6 + 8.0).clamp(24.0, (w * 0.28).max(24.0));
     let right = 6.0;
     let bottom = if spec.labels.is_empty() { 8.0 } else { 18.0 };
     let plot_x = left;
@@ -527,7 +527,7 @@ fn render_horizontal_bar(
     let (n, min_v, max_v) = data_range(spec, stacked);
     let (lo, hi, ticks) = nice_ticks(min_v, max_v, 4);
     let max_lbl_chars = spec.labels.iter().map(|s| s.chars().count()).max().unwrap_or(4);
-    let left = (max_lbl_chars as f64 * 4.6 + 10.0).clamp(32.0, w * 0.34);
+    let left = (max_lbl_chars as f64 * 4.6 + 10.0).clamp(32.0, (w * 0.34).max(32.0));
     let right = if show_values { 32.0 } else { 10.0 };
     let bottom = 16.0;
     let plot_x = left;
@@ -951,26 +951,43 @@ mod tests {
     use super::*;
     use matenadar_model::widgets::ChartSeries;
 
+    fn sample(kind: &str) -> ChartSpec {
+        ChartSpec {
+            kind: kind.into(),
+            labels: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+            series: vec![
+                ChartSeries { name: Some("2025".into()), color: None, values: vec![12.0, 18.5, 24.0, 31.2] },
+                ChartSeries { name: Some("2026".into()), color: None, values: vec![15.0, 22.0, 29.0, 38.0] },
+            ],
+            title: Some("Revenue".into()),
+            show_values: Some(true),
+            value_prefix: Some("$".into()),
+            value_suffix: Some("k".into()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn renders_all_chart_kinds_without_panic() {
         let color = |c: &matenadar_model::Color| c.0.clone();
         for kind in ["bar", "line", "area", "donut", "pie", "sparkline"] {
-            let spec = ChartSpec {
-                kind: kind.into(),
-                labels: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
-                series: vec![
-                    ChartSeries { name: Some("2025".into()), color: None, values: vec![12.0, 18.5, 24.0, 31.2] },
-                    ChartSeries { name: Some("2026".into()), color: None, values: vec![15.0, 22.0, 29.0, 38.0] },
-                ],
-                title: Some("Revenue".into()),
-                show_values: Some(true),
-                value_prefix: Some("$".into()),
-                value_suffix: Some("k".into()),
-                ..Default::default()
-            };
-            let out = render(&spec, 280.0, 160.0, &color);
+            let out = render(&sample(kind), 280.0, 160.0, &color);
             assert!(out.svg.starts_with("<svg ") && out.svg.ends_with("</svg>"), "{kind}");
             assert!(!out.labels.is_empty(), "{kind} labels");
+        }
+    }
+
+    /// One that is being resized can be as small as can be for a moment.
+    #[test]
+    fn charts_of_any_size_can_be_drawn() {
+        let color = |c: &matenadar_model::Color| c.0.clone();
+        for kind in ["bar", "line", "area", "donut", "pie", "sparkline"] {
+            for orientation in [None, Some("horizontal".to_string())] {
+                let spec = ChartSpec { orientation, ..sample(kind) };
+                for (w, h) in [(0.0, 0.0), (1.0, 200.0), (20.0, 20.0), (64.0, 100.0), (85.0, 100.0), (94.0, 60.0), (300.0, 1.0)] {
+                    render(&spec, w, h, &color);
+                }
+            }
         }
     }
 }

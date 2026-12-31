@@ -7,6 +7,7 @@
 //! without affecting SVGs, images already below `max_ppi`, or interactive edit
 //! latency.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::{Mutex, OnceLock};
@@ -20,11 +21,14 @@ use typst::model::Document as _;
 use typst::visualize::{ExchangeFormat, Image, ImageKind, RasterFormat, RasterImage};
 use typst_layout::PagedDocument;
 
+use crate::lazy_images::{BARE, for_pdf};
+use crate::scale::Sample;
+
 const LOBES: f64 = 3.0;
 
-/// Bounded cache of processed images across exports: `(src_hash, target_w, target_h, jpeg_quality) -> (bytes, is_jpeg)`.
+/// Bounded cache of processed images across exports: `(src_hash, target_w, target_h, jpeg_quality) -> (data, format)`.
 type CacheKey = (u128, u32, u32, Option<u8>);
-type CacheEntry = (CacheKey, Bytes, bool);
+type CacheEntry = (CacheKey, Bytes, RasterFormat);
 const RESAMPLE_CACHE_BYTES: usize = 128 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,119 +47,179 @@ pub struct Pixels {
 
 impl Pixels {
     pub fn has_alpha(&self) -> bool {
-        self.channels == 2 || self.channels == 4
+        has_alpha(self.channels)
     }
 }
 
 /// Resamples the window `[x0, y0, x1, y1]` of `src` to `size` pixels using
 /// separable Lanczos-3 over premultiplied encoded samples.
 pub fn resample(src: &Pixels, window: [f64; 4], size: (u32, u32)) -> Pixels {
-    let (ow, oh) = (size.0 as usize, size.1 as usize);
-    let n = src.channels;
-    let across = Weights::new(src.width as usize, window[0], window[2], ow);
-    let down = Weights::new(src.height as usize, window[1], window[3], oh);
+    let from = (src.width as usize, src.height as usize);
+    let to = (size.0 as usize, size.1 as usize);
+    let samples = match &src.samples {
+        SampleBuf::Eight(s) => SampleBuf::Eight(resampled(s, src.channels, from, window, to)),
+        SampleBuf::Sixteen(s) => SampleBuf::Sixteen(resampled(s, src.channels, from, window, to)),
+    };
+    Pixels { width: size.0, height: size.1, channels: src.channels, samples }
+}
+
+/// `img` resampled to `size` pixels at eight bits a channel: grey if it is grey, and with
+/// its alpha channel only if `alpha` says that there is something to see through.
+pub(crate) fn resize(img: &DynamicImage, alpha: bool, size: (u32, u32)) -> Option<DynamicImage> {
+    let colour = img.color().has_color();
+    let pixels: Cow<[u8]> = match (img, colour, alpha) {
+        (DynamicImage::ImageLuma8(p), _, false) => Cow::Borrowed(p),
+        (DynamicImage::ImageLumaA8(p), _, true) => Cow::Borrowed(p),
+        (DynamicImage::ImageRgb8(p), _, false) => Cow::Borrowed(p),
+        (DynamicImage::ImageRgba8(p), _, true) => Cow::Borrowed(p),
+        (_, false, false) => Cow::Owned(img.to_luma8().into_raw()),
+        (_, false, true) => Cow::Owned(img.to_luma_alpha8().into_raw()),
+        (_, true, false) => Cow::Owned(img.to_rgb8().into_raw()),
+        (_, true, true) => Cow::Owned(img.to_rgba8().into_raw()),
+    };
+    let channels = if colour { 3 } else { 1 } + usize::from(alpha);
+    let window = [0.0, 0.0, img.width() as f64, img.height() as f64];
+    let from = (img.width() as usize, img.height() as usize);
+    let out = resampled(&pixels, channels, from, window, (size.0 as usize, size.1 as usize));
+    Some(match channels {
+        1 => image::GrayImage::from_raw(size.0, size.1, out)?.into(),
+        2 => image::GrayAlphaImage::from_raw(size.0, size.1, out)?.into(),
+        3 => image::RgbImage::from_raw(size.0, size.1, out)?.into(),
+        _ => image::RgbaImage::from_raw(size.0, size.1, out)?.into(),
+    })
+}
+
+fn resampled<S: Sample>(
+    pixels: &[S],
+    channels: usize,
+    from: (usize, usize),
+    window: [f64; 4],
+    to: (usize, usize),
+) -> Vec<S> {
+    match channels {
+        1 => passes::<S, 1, 16, 16>(pixels, from, window, to),
+        2 => passes::<S, 2, 8, 16>(pixels, from, window, to),
+        3 => passes::<S, 3, 8, 24>(pixels, from, window, to),
+        _ => passes::<S, 4, 4, 16>(pixels, from, window, to),
+    }
+}
+
+/// Both passes over pixels of `N` channels: across, `ROWS` rows at a time whose channels fill
+/// `LANES` lanes, then down. Each value is summed up in the order of its pixels, as if alone.
+fn passes<S: Sample, const N: usize, const ROWS: usize, const LANES: usize>(
+    pixels: &[S],
+    from: (usize, usize),
+    window: [f64; 4],
+    to: (usize, usize),
+) -> Vec<S> {
+    const { assert!(N * ROWS == LANES) };
+    let across = Weights::new(from.0, window[0], window[2], to.0);
+    let down = Weights::new(from.1, window[1], window[3], to.1);
     let (x0, x1) = across.span();
     let (y0, y1) = down.span();
+    let stride = N * to.0;
+    let mut out = vec![S::default(); stride * to.1];
 
-    let mut rows = vec![0f32; (y1 - y0) * ow * n];
-    let mut line = vec![0f32; (x1 - x0) * n];
-    for (r, out) in rows.chunks_exact_mut(ow * n).enumerate() {
-        unpack(src, y0 + r, x0, x1, &mut line);
-        match n {
-            1 => across.apply::<1>(&line, out),
-            2 => across.apply::<2>(&line, out),
-            3 => across.apply::<3>(&line, out),
-            _ => across.apply::<4>(&line, out),
+    // The rows of the result from `first` on.
+    let work = |first: usize, out: &mut [S]| {
+        // The rows from `base` to `end`, resampled across: those the current one of the result
+        // is made of, and room to go on for a while before they are moved to the front.
+        let taps = (first..first + out.len() / stride).map(|o| down.taps(o).1.len()).max().unwrap_or(0);
+        let room = 2 * (taps + ROWS);
+        let mut rows = vec![0f32; room * stride];
+        let (mut base, mut end) = (0, 0);
+        let mut lanes = vec![[0f32; LANES]; x1 - x0];
+        let mut sums = vec![0f32; stride];
+        for (o, out) in out.chunks_exact_mut(stride).enumerate() {
+            let (start, weights) = down.taps(first + o);
+            if start < base || start > end {
+                (base, end) = (start, start);
+            }
+            while end < start + weights.len() {
+                if end - base + ROWS > room {
+                    rows.copy_within((start - base) * stride..(end - base) * stride, 0);
+                    base = start;
+                }
+                // Below the last row, that one again: nothing is made of it.
+                let row = |r: usize| &pixels[((y0 + end + r).min(y1 - 1) * from.0 + x0) * N..][..(x1 - x0) * N];
+                unpack::<S, N, ROWS, LANES>(std::array::from_fn(row), &mut lanes);
+                let mut into = rows[(end - base) * stride..].chunks_exact_mut(stride);
+                let mut into: [&mut [[f32; N]]; ROWS] =
+                    std::array::from_fn(|_| into.next().expect("room for more rows").as_chunks_mut().0);
+                for x in 0..to.0 {
+                    let (start, weights) = across.taps(x);
+                    let sums = crate::scale::sum(&lanes[start..][..weights.len()], weights);
+                    for (row, px) in into.iter_mut().zip(sums.as_chunks().0) {
+                        row[x] = *px;
+                    }
+                }
+                end += ROWS;
+            }
+            crate::scale::add(&mut sums, weights, |i| &rows[(start - base + i) * stride..][..stride]);
+            encode::<S, N>(&sums, out);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Each part starts with some rows that the one before it had as well: few, large parts.
+        let part = to.1.div_ceil(rayon::current_num_threads()).max(64);
+        out.par_chunks_mut(part * stride).enumerate().for_each(|(i, out)| work(i * part, out));
+    }
+    #[cfg(target_arch = "wasm32")]
+    work(0, &mut out);
+    out
+}
+
+/// Rows of samples side by side, as values from 0 to 1, colours times their alpha.
+#[inline(never)]
+fn unpack<S: Sample, const N: usize, const ROWS: usize, const LANES: usize>(
+    rows: [&[S]; ROWS],
+    lanes: &mut [[f32; LANES]],
+) {
+    let rows = rows.map(|row| &row.as_chunks::<N>().0[..lanes.len()]);
+    for (x, lanes) in lanes.iter_mut().enumerate() {
+        let mut samples = [S::default(); LANES];
+        for (px, row) in samples.as_chunks_mut().0.iter_mut().zip(rows) {
+            *px = row[x];
+        }
+        for (lane, sample) in lanes.iter_mut().zip(samples) {
+            let value: f32 = sample.into();
+            *lane = value / S::MAX;
+        }
+        if has_alpha(N) {
+            for px in lanes.as_chunks_mut::<N>().0 {
+                for c in 0..N - 1 {
+                    px[c] *= px[N - 1];
+                }
+            }
         }
     }
+}
 
-    let sixteen = matches!(src.samples, SampleBuf::Sixteen(_));
-    let mut out8 = Vec::new();
-    let mut out16 = Vec::new();
-    if sixteen {
-        out16.reserve_exact(oh * ow * n);
+/// A row of sums as samples, colours without their alpha.
+#[inline(never)]
+fn encode<S: Sample, const N: usize>(sums: &[f32], out: &mut [S]) {
+    let sample = |value: f32| S::whole((value.clamp(0.0, 1.0) * S::MAX + 0.5) as i32);
+    if has_alpha(N) {
+        for (px, out) in sums.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<N>().0) {
+            let alpha = px[N - 1].clamp(0.0, 1.0);
+            // No colour is left where the pixel is clear.
+            let mut by = [if alpha > 0.0 { alpha } else { f32::INFINITY }; N];
+            let mut px = *px;
+            (px[N - 1], by[N - 1]) = (alpha, 1.0);
+            for c in 0..N {
+                out[c] = sample(px[c] / by[c]);
+            }
+        }
     } else {
-        out8.reserve_exact(oh * ow * n);
-    }
-    let mut acc = vec![0f32; ow * n];
-    for o in 0..oh {
-        acc.fill(0.0);
-        let (start, taps) = down.taps(o);
-        let band = &rows[start * ow * n..(start + taps.len()) * ow * n];
-        for (&w, row) in taps.iter().zip(band.chunks_exact(ow * n)) {
-            for (a, v) in acc.iter_mut().zip(row) {
-                *a += w * v;
-            }
-        }
-        if sixteen {
-            encode_row(&acc, n, src.has_alpha(), |v| {
-                out16.push((v * 65535.0 + 0.5) as u16)
-            });
-        } else {
-            encode_row(&acc, n, src.has_alpha(), |v| {
-                out8.push((v * 255.0 + 0.5) as u8)
-            });
-        }
-    }
-    Pixels {
-        width: size.0,
-        height: size.1,
-        channels: n,
-        samples: if sixteen { SampleBuf::Sixteen(out16) } else { SampleBuf::Eight(out8) },
-    }
-}
-
-fn unpack(src: &Pixels, y: usize, x0: usize, x1: usize, line: &mut [f32]) {
-    let n = src.channels;
-    let alpha = src.has_alpha();
-    let colours = if alpha { n - 1 } else { n };
-    let start = (y * src.width as usize + x0) * n;
-    let end = (y * src.width as usize + x1) * n;
-    match &src.samples {
-        SampleBuf::Eight(s) => {
-            for (px, out) in s[start..end].chunks_exact(n).zip(line.chunks_exact_mut(n)) {
-                let a = if alpha { f32::from(px[n - 1]) / 255.0 } else { 1.0 };
-                for c in 0..colours {
-                    out[c] = f32::from(px[c]) / 255.0 * a;
-                }
-                if alpha {
-                    out[n - 1] = a;
-                }
-            }
-        }
-        SampleBuf::Sixteen(s) => {
-            for (px, out) in s[start..end].chunks_exact(n).zip(line.chunks_exact_mut(n)) {
-                let a = if alpha { f32::from(px[n - 1]) / 65535.0 } else { 1.0 };
-                for c in 0..colours {
-                    out[c] = f32::from(px[c]) / 65535.0 * a;
-                }
-                if alpha {
-                    out[n - 1] = a;
-                }
-            }
+        for (sum, out) in sums.iter().zip(out) {
+            *out = sample(*sum);
         }
     }
 }
 
-#[inline(always)]
-fn encode_row(acc: &[f32], n: usize, alpha: bool, mut emit: impl FnMut(f32)) {
-    let colours = if alpha { n - 1 } else { n };
-    for px in acc.chunks_exact(n) {
-        let a = if alpha { px[n - 1].clamp(0.0, 1.0) } else { 1.0 };
-        for &c in &px[..colours] {
-            let v = if !alpha {
-                c
-            } else if a > 0.0 {
-                c / a
-            } else {
-                0.0
-            };
-            emit(v.clamp(0.0, 1.0));
-        }
-        if alpha {
-            emit(a);
-        }
-    }
+const fn has_alpha(channels: usize) -> bool {
+    channels == 2 || channels == 4
 }
 
 struct Weights {
@@ -211,21 +275,6 @@ impl Weights {
     fn taps(&self, i: usize) -> (usize, &[f32]) {
         (self.starts[i], &self.values[self.offsets[i]..self.offsets[i + 1]])
     }
-
-    #[inline(always)]
-    fn apply<const N: usize>(&self, line: &[f32], out: &mut [f32]) {
-        let (line, _) = line.as_chunks::<N>();
-        for (i, dst) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-            let (start, taps) = self.taps(i);
-            let mut acc = [0f32; N];
-            for (&w, px) in taps.iter().zip(&line[start..start + taps.len()]) {
-                for c in 0..N {
-                    acc[c] += w * px[c];
-                }
-            }
-            *dst = acc;
-        }
-    }
 }
 
 fn lanczos(t: f64) -> f64 {
@@ -242,11 +291,15 @@ fn lanczos(t: f64) -> f64 {
 /// Returns `true` when every pixel in `img` is completely opaque, even if its
 /// pixel format carries an alpha channel (e.g. an RGBA PNG with alpha == 255).
 pub fn is_effectively_opaque(img: &DynamicImage) -> bool {
+    /// Whether the last of every `N` samples is `full`; whole blocks of them at a time.
+    fn all<S: Copy + PartialEq, const N: usize>(samples: &[S], full: S) -> bool {
+        samples.as_chunks::<N>().0.chunks(256).all(|block| block.iter().fold(true, |all, px| all & (px[N - 1] == full)))
+    }
     match img {
-        DynamicImage::ImageRgba8(buf) => buf.as_raw().chunks_exact(4).all(|px| px[3] == 255),
-        DynamicImage::ImageLumaA8(buf) => buf.as_raw().chunks_exact(2).all(|px| px[1] == 255),
-        DynamicImage::ImageRgba16(buf) => buf.as_raw().chunks_exact(4).all(|px| px[3] == u16::MAX),
-        DynamicImage::ImageLumaA16(buf) => buf.as_raw().chunks_exact(2).all(|px| px[1] == u16::MAX),
+        DynamicImage::ImageRgba8(buf) => all::<_, 4>(buf, 255),
+        DynamicImage::ImageLumaA8(buf) => all::<_, 2>(buf, 255),
+        DynamicImage::ImageRgba16(buf) => all::<_, 4>(buf, u16::MAX),
+        DynamicImage::ImageLumaA16(buf) => all::<_, 2>(buf, u16::MAX),
         DynamicImage::ImageRgba32F(buf) => buf.as_raw().chunks_exact(4).all(|px| px[3] >= 1.0),
         _ => true,
     }
@@ -365,7 +418,7 @@ fn collect_frame(
                         jpeg_quality,
                     )
                 {
-                    let key = (typst::utils::hash128(raster.data()), target.0, target.1, jpeg_quality);
+                    let key = (typst::utils::hash128(raster), target.0, target.1, jpeg_quality);
                     if seen.insert(key) {
                         work.push((key, raster.clone(), target));
                     }
@@ -398,7 +451,7 @@ fn apply_frame(
                         jpeg_quality,
                     )
                 {
-                    let key = (typst::utils::hash128(raster.data()), target.0, target.1, jpeg_quality);
+                    let key = (typst::utils::hash128(raster), target.0, target.1, jpeg_quality);
                     if let Some(next_raster) = replaced.get(&key) {
                         *img = Image::new(next_raster.clone(), img.alt().map(Into::into), img.scaling());
                         changed = true;
@@ -430,11 +483,11 @@ fn process_raster(
     jpeg_quality: Option<u8>,
 ) -> Option<RasterImage> {
     let raw = raster.data();
-    let key: CacheKey = (typst::utils::hash128(raw), target.0, target.1, jpeg_quality);
+    let key: CacheKey = (typst::utils::hash128(raster), target.0, target.1, jpeg_quality);
+    let icc = raster.icc().cloned().map(Smart::Custom).unwrap_or(Smart::Auto);
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((_, bytes, is_jpg)) = cache.lock().ok()?.iter().find(|(k, _, _)| *k == key).cloned() {
-        let fmt = if is_jpg { ExchangeFormat::Jpg } else { ExchangeFormat::Png };
-        return RasterImage::new(bytes, fmt, raster.icc().cloned().map(Smart::Custom).unwrap_or(Smart::Auto)).ok();
+    if let Some((_, data, format)) = cache.lock().ok()?.iter().find(|(k, _, _)| *k == key).cloned() {
+        return RasterImage::new(data, format, icc).ok();
     }
 
     // Reuse Typst's already-decoded DynamicImage instead of re-decoding `raw`.
@@ -449,20 +502,7 @@ fn process_raster(
     let was_jpg = matches!(raster.format(), RasterFormat::Exchange(ExchangeFormat::Jpg));
 
     let out_img = if needs_resize {
-        let src = match (is_gray, real_alpha) {
-            (true, false) => Pixels { width: w, height: h, channels: 1, samples: SampleBuf::Eight(dyn_img.to_luma8().into_raw()) },
-            (true, true) => Pixels { width: w, height: h, channels: 2, samples: SampleBuf::Eight(dyn_img.to_luma_alpha8().into_raw()) },
-            (false, false) => Pixels { width: w, height: h, channels: 3, samples: SampleBuf::Eight(dyn_img.to_rgb8().into_raw()) },
-            (false, true) => Pixels { width: w, height: h, channels: 4, samples: SampleBuf::Eight(dyn_img.to_rgba8().into_raw()) },
-        };
-        let resampled = resample(&src, [0.0, 0.0, w as f64, h as f64], target);
-        let SampleBuf::Eight(buf) = resampled.samples else { return None };
-        match resampled.channels {
-            1 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(target.0, target.1, buf)?),
-            2 => DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(target.0, target.1, buf)?),
-            3 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(target.0, target.1, buf)?),
-            _ => DynamicImage::ImageRgba8(image::RgbaImage::from_raw(target.0, target.1, buf)?),
-        }
+        resize(dyn_img, real_alpha, target)?
     } else {
         // Not resizing: only convert non-JPEG opaque color images when jpeg_quality is set.
         if jpeg_quality.is_none() || was_jpg || is_gray || real_alpha {
@@ -474,23 +514,17 @@ fn process_raster(
     let want_jpg = !real_alpha
         && ((was_jpg && needs_resize)
             || (jpeg_quality.is_some() && !is_gray && target.0 >= 64 && target.1 >= 64));
-    let mut encoded = Vec::new();
-    let fmt = if want_jpg {
-        let q = jpeg_quality.unwrap_or(90);
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, q);
-        out_img.write_with_encoder(enc).ok()?;
+    let next = if want_jpg {
+        let encoded = crate::jpeg::encode_image(&out_img, jpeg_quality.unwrap_or(90)).ok()?;
         if !needs_resize && encoded.len() >= raw.len() {
             return None;
         }
-        ExchangeFormat::Jpg
+        RasterImage::new(Bytes::new(encoded), ExchangeFormat::Jpg, icc).ok()?
     } else {
-        encoded = crate::tone::encode_fast_png(&out_img)?;
-        ExchangeFormat::Png
+        for_pdf(out_img, icc, BARE)?
     };
-    let bytes = Bytes::new(encoded);
-    let next = RasterImage::new(bytes.clone(), fmt, raster.icc().cloned().map(Smart::Custom).unwrap_or(Smart::Auto)).ok()?;
     if let Ok(mut c) = cache.lock() {
-        c.push((key, bytes, want_jpg));
+        c.push((key, next.data().clone(), next.format()));
         let mut total: usize = c.iter().map(|e| e.1.len()).sum();
         while total > RESAMPLE_CACHE_BYTES && c.len() > 1 {
             total -= c.remove(0).1.len();
@@ -502,6 +536,134 @@ fn process_raster(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made-up samples that are the same every time, with stretches of one value.
+    fn picture(width: u32, height: u32, channels: usize) -> Vec<u16> {
+        let (mut state, mut flat) = (0x2545_f491_4f6c_dd1du64 ^ width as u64, 0);
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u32
+        };
+        (0..(width * height) as usize * channels)
+            .map(|_| {
+                let n = next();
+                if n.is_multiple_of(97) {
+                    flat = [0, 0xffff, 0x8000, 0x1234][n as usize / 97 % 4];
+                }
+                if n % 7 < 4 { flat } else { n as u16 }
+            })
+            .collect()
+    }
+
+    /// What `resample` is to give, worked out one value after another; `max` is the largest sample.
+    fn plainly(samples: &[u16], max: f32, src: &Pixels, window: [f64; 4], size: (u32, u32)) -> Vec<u16> {
+        let n = src.channels;
+        let (width, height) = (src.width as usize, src.height as usize);
+        let across = Weights::new(width, window[0], window[2], size.0 as usize);
+        let down = Weights::new(height, window[1], window[3], size.1 as usize);
+        let value = |x: usize, y: usize, c: usize| {
+            let px = &samples[(y * width + x) * n..][..n];
+            let alpha = if src.has_alpha() { px[n - 1] as f32 / max } else { 1.0 };
+            if src.has_alpha() && c == n - 1 { alpha } else { px[c] as f32 / max * alpha }
+        };
+        let (x0, y0) = (across.span().0, down.span().0);
+        let mut out = Vec::new();
+        for oy in 0..size.1 as usize {
+            for ox in 0..size.0 as usize {
+                let px: Vec<f32> = (0..n)
+                    .map(|c| {
+                        let (top, rows) = down.taps(oy);
+                        rows.iter().enumerate().fold(0.0, |sum, (y, weight)| {
+                            let (left, columns) = across.taps(ox);
+                            let row = columns.iter().enumerate().fold(0.0, |sum, (x, weight)| {
+                                sum + value(x0 + left + x, y0 + top + y, c) * weight
+                            });
+                            sum + row * weight
+                        })
+                    })
+                    .collect();
+                let alpha = if src.has_alpha() { px[n - 1].clamp(0.0, 1.0) } else { 1.0 };
+                for (c, sum) in px.iter().enumerate() {
+                    let value = match src.has_alpha() {
+                        true if c == n - 1 => alpha,
+                        true if alpha > 0.0 => sum / alpha,
+                        true => 0.0,
+                        false => *sum,
+                    };
+                    out.push((value.clamp(0.0, 1.0) * max + 0.5) as u16);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn whole_rows_at_once_come_out_as_one_value_after_another() {
+        let sizes = [
+            ((1, 1), (3, 2)),
+            ((7, 5), (3, 2)),
+            ((33, 40), (32, 40)),
+            ((64, 48), (17, 13)),
+            ((97, 61), (13, 9)),
+            ((31, 300), (12, 141)),
+            ((300, 7), (40, 1)),
+        ];
+        for ((width, height), size) in sizes {
+            let (w, h) = (width as f64, height as f64);
+            for window in [[0.0, 0.0, w, h], [0.2 * w, 0.1 * h, 0.9 * w, 0.75 * h]] {
+                for channels in 1..=4 {
+                    let samples = picture(width, height, channels);
+                    let of = |samples| Pixels { width, height, channels, samples };
+                    let src = of(SampleBuf::Sixteen(samples.clone()));
+                    let SampleBuf::Sixteen(out) = resample(&src, window, size).samples else { panic!() };
+                    assert_eq!(out, plainly(&samples, 65535.0, &src, window, size), "{channels} × 16 bits, {width}x{height} to {size:?}");
+                    let samples: Vec<u16> = samples.into_iter().map(|s| s >> 8).collect();
+                    let src = of(SampleBuf::Eight(samples.iter().map(|&s| s as u8).collect()));
+                    let SampleBuf::Eight(out) = resample(&src, window, size).samples else { panic!() };
+                    let out: Vec<u16> = out.into_iter().map(u16::from).collect();
+                    assert_eq!(out, plainly(&samples, 255.0, &src, window, size), "{channels} × 8 bits, {width}x{height} to {size:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_is_resized_in_the_channels_it_needs() {
+        let (w, h, size) = (30, 20, (11, 7));
+        let window = [0.0, 0.0, w as f64, h as f64];
+        let raw = |channels| picture(w, h, channels);
+        let kinds: [DynamicImage; 8] = [
+            image::GrayImage::from_raw(w, h, raw(1).iter().map(|&s| s as u8).collect()).unwrap().into(),
+            image::GrayAlphaImage::from_raw(w, h, raw(2).iter().map(|&s| s as u8).collect()).unwrap().into(),
+            image::RgbImage::from_raw(w, h, raw(3).iter().map(|&s| s as u8).collect()).unwrap().into(),
+            image::RgbaImage::from_raw(w, h, raw(4).iter().map(|&s| s as u8).collect()).unwrap().into(),
+            DynamicImage::ImageLuma16(image::ImageBuffer::from_raw(w, h, raw(1)).unwrap()),
+            DynamicImage::ImageLumaA16(image::ImageBuffer::from_raw(w, h, raw(2)).unwrap()),
+            DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(w, h, raw(3)).unwrap()),
+            DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(w, h, raw(4)).unwrap()),
+        ];
+        for img in kinds {
+            for alpha in [false, true] {
+                if alpha && !img.color().has_alpha() {
+                    continue;
+                }
+                let (channels, samples) = match (img.color().has_color(), alpha) {
+                    (false, false) => (1, img.to_luma8().into_raw()),
+                    (false, true) => (2, img.to_luma_alpha8().into_raw()),
+                    (true, false) => (3, img.to_rgb8().into_raw()),
+                    (true, true) => (4, img.to_rgba8().into_raw()),
+                };
+                let src = Pixels { width: w, height: h, channels, samples: SampleBuf::Eight(samples) };
+                let SampleBuf::Eight(expected) = resample(&src, window, size).samples else { panic!() };
+                let out = resize(&img, alpha, size).unwrap();
+                assert_eq!((out.width(), out.height()), size);
+                assert_eq!(out.color().channel_count() as usize, channels, "{:?}", img.color());
+                assert!(out.as_bytes() == expected, "{:?}", img.color());
+            }
+        }
+    }
 
     #[test]
     fn lanczos_keeps_flat_colour_and_premultiplies_alpha() {

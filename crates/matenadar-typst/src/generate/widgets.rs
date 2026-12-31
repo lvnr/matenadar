@@ -88,7 +88,7 @@ impl Gen<'_> {
     /// or a character style), as a Typst dictionary.
     fn text_of(&mut self, style: Option<&str>, size: Option<f64>) -> String {
         let mut t = match style {
-            Some(n) if self.doc.design.styles.contains_key(n) => self.doc.design.style(n).text,
+            Some(n) if self.doc.design.styles.contains_key(n) => self.names.style(n).text.clone(),
             Some(n) => self.doc.design.spans.get(n).cloned().unwrap_or_default(),
             None => TextStyle::default(),
         };
@@ -310,9 +310,8 @@ impl Gen<'_> {
     pub(super) fn balloon(&mut self, b: &Balloon, place: &Place) -> String {
         let style = b.style.clone().or_else(|| self.doc.design.styles.contains_key("balloon").then(|| "balloon".to_string()));
         let st = match (&style, &b.set) {
-            (Some(n), s) => self.style_with(n, s.as_ref()),
-            (None, Some(s)) => self.style_with("", Some(s)),
-            (None, None) => "mt-base".to_string(),
+            (None, None) => self.names.base.clone(),
+            (name, set) => self.styled_with(name.as_deref().unwrap_or(""), set.as_ref()),
         };
         let para = Para { id: place.id.as_ref().map(|id| format!("{id}.p")), content: content_of(&b.text, &b.content), ..Para::default() };
         if let (Some(frame), Some(pid)) = (&place.id, &para.id) {

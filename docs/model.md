@@ -609,7 +609,7 @@ epubcheck in the tests.
 
 `scripts/wasm.sh` builds the engine for the browser into `dist/`:
 
-- `matenadar.wasm` (about 24 MB, 7 MB with brotli; no imports) and
+- `matenadar.wasm` (about 26 MB, 7 MB with brotli; no imports) and
   `matenadar.js`, the engine with a synchronous API;
 - `worker.js`, which runs it in a worker, and `client.js`, the page's side,
   which gives every method as a promise;
@@ -662,7 +662,7 @@ diagnostics (checked again only on the pages that changed):
 
 | | |
 |---|---|
-| Loading | `assets(doc)`, `addFont(bytes)`, `addFonts(...sources)`, `addFile(path, bytes)`, `open(doc, check)`, `openFrom(doc, {root, fonts, check})`, `fonts()`, `close()` |
+| Loading | `warmUp()` (readies the engine's code while there is time before the first document; the worker does it by itself), `assets(doc)`, `addFont(bytes)`, `addFonts(...sources)`, `addFile(path, bytes)`, `open(doc, check)`, `openFrom(doc, {root, fonts, check})`, `fonts()`, `close()` |
 | Pages | `pages()` (trim, bleed per side, recto or verso, master, margins, speaker `notes`), `spreads()`, `notes(page)`, `svg(page, {bleed})`, `png(page, {scale, bleed})`, `rgba(page, {scale, bleed})` (for a canvas), `pdf({standard, standards, tagged, attachments, max_ppi, timestamp})`, `fingerprint()`, `fontsUsed()` |
 | Finding | `hit(page, x, y)` (the innermost node, its extent on the page, the byte offset in its words, the element around it and every ancestor), `rects(id)`, `node(id)`, `lines(id)`, `locate`, `position`, `layout`, `document()` |
 | Words | `setWords(id, runs)`, `insertText(id, offset, text)` and `deleteText(id, start, end)` (marks kept), `insertBlock({after}, block)`, `removeBlock(id)`; `splitBlock(id, offset, newId, end)` (the words after the offset go to a new block after it, with its style and overrides but not those of a paragraph's start; a heading split at its end is followed by a paragraph; with `end`, the words `offset..end` go first, as Enter over a selection does, in the same step), `joinBlock(id)` (to the paragraph or heading before it: `{into, offset}`), `markText(id, start, end, field, value)` (`em`, `strong`, `span`, `color`, `size`, `tracking`, `case`… on a range of a paragraph's, heading's or text frame's words; null takes the mark off) |

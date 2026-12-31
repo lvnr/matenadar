@@ -1,5 +1,7 @@
 //! Elements: things placed at a position.
 
+use std::borrow::Cow;
+
 use matenadar_model::Length;
 use matenadar_model::block::{Block, Inline, Para, Run, content_of};
 use matenadar_model::element::{
@@ -9,9 +11,10 @@ use matenadar_model::style::{Gradient, Radius, Stroke, TextStyle};
 use matenadar_model::units::num;
 
 use super::Gen;
+use super::blocks::FlowCx;
 use super::typ::{anchor, insets, insets_pt, radius, str_lit, stroke_outset, when};
 use crate::effects::Effect;
-use crate::glyphs::{LetterSpec, letter, pick, qr_runs, svg_group, tint_svg, weight_number};
+use crate::glyphs::{LetterSpec, drawing, pick, qr_list, svg_group, tint_svg, weight_number};
 
 type FadedEntry = ((String, u64, u128), Vec<u8>, &'static str);
 static FADED_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<FadedEntry>>> = std::sync::OnceLock::new();
@@ -72,7 +75,7 @@ impl Gen<'_> {
         let body = match e {
             Element::Text(t) => {
                 if let Some(id) = place.id.as_deref().filter(|id| self.labels && super::label_safe(id)) {
-                    self.raw(&format!("#place(top + left, dx: {x}, dy: {y}, [#metadata({}) <{id}>])\n", str_lit(id)));
+                    self.put(format_args!("#place(top + left, dx: {x}, dy: {y}, [#metadata({}) <{id}>])\n", str_lit(id)));
                 }
                 self.text_frame(t, &place, &x, &y, fx, fy, rot, scaled, geom);
                 self.placed_node(place.id.as_deref(), if place.decorative == Some(true) { "decorative" } else { "text" }, start);
@@ -257,7 +260,8 @@ impl Gen<'_> {
                                     g2.element(c, scaled);
                                 }
                             } else {
-                                g2.flow(&x.blocks, "mt-base", scaled);
+                                let base = g2.names.base.clone();
+                                g2.flow(&x.blocks, &base, scaled);
                             }
                         });
                         self.depth -= 1;
@@ -277,12 +281,11 @@ impl Gen<'_> {
             Element::Qr(q) => {
                 let dark = q.color.as_ref().map(|c| self.pal.color(c)).unwrap_or_else(|| "black".into());
                 let light = q.background.as_ref().map(|c| self.pal.color(c)).unwrap_or_else(|| "none".into());
-                match qr_runs(&q.data, q.ecc.as_deref().unwrap_or("M"), q.quiet.unwrap_or(0)) {
+                match qr_list(&q.data, q.ecc.as_deref().unwrap_or("M"), q.quiet.unwrap_or(0)) {
                     Ok((runs, n)) => {
                         // Drawn as one vector shape, so every renderer keeps the modules square.
                         let w = place.w.map(|w| w.typst()).unwrap_or_else(|| "1in".into());
-                        let runs: Vec<String> = runs.iter().map(|(x, y, l)| format!("({x},{y},{l})")).collect();
-                        format!("mt-qr({w}, {n}, ({},), {dark}, {light})", runs.join(","))
+                        format!("mt-qr({w}, {n}, ({runs},), {dark}, {light})")
                     }
                     Err(err) => {
                         self.problem(err);
@@ -365,7 +368,7 @@ impl Gen<'_> {
         let placed = format!("mt-at({x}, {y}, {}, {}, {body})", num(fx), num(fy));
         if let Some(id) = place.id.as_deref().filter(|id| self.labels && super::label_safe(id)) {
             // A marker at the element's position, for locating it.
-            self.raw(&format!("#place(top + left, dx: {x}, dy: {y}, [#metadata({}) <{id}>])\n", str_lit(id)));
+            self.put(format_args!("#place(top + left, dx: {x}, dy: {y}, [#metadata({}) <{id}>])\n", str_lit(id)));
         }
         self.wrap_when(place.when.as_deref(), &placed);
         self.placed_node(place.id.as_deref(), if place.decorative == Some(true) { "decorative" } else { e.kind() }, start);
@@ -405,8 +408,8 @@ impl Gen<'_> {
     /// auxiliary layers like shadows emitted ahead of an already-captured body).
     fn wrap_when_raw(&mut self, cond: Option<&str>, body: &str) {
         match cond {
-            Some(c) if !c.trim().is_empty() => self.raw(&format!("#context if {} {{ {body} }}\n", when(c))),
-            _ => self.raw(&format!("#{body}\n")),
+            Some(c) if !c.trim().is_empty() => self.put(format_args!("#context if {} {{ {body} }}\n", when(c))),
+            _ => self.put(format_args!("#{body}\n")),
         }
     }
 
@@ -453,7 +456,7 @@ impl Gen<'_> {
         let t: TextStyle = base.with(&ct.style);
         let fams = {
             let f = self.families(&t);
-            let f = if f.is_empty() { self.families(&self.doc.design.style("").text) } else { f };
+            let f = if f.is_empty() { self.families(&self.names.base.style.text) } else { f };
             if f.is_empty() {
                 let mut fb = vec!["Libertinus Serif".to_string()];
                 fb.extend(self.fonts.families());
@@ -828,7 +831,7 @@ impl Gen<'_> {
         let spec_id = typst::utils::hash128(&format!("{spec:?}"));
         let placeholder = crate::lazy_images::shadow_placeholder_svg(&spec, spec_id);
         let ph_hash = typst::utils::hash128(&placeholder);
-        self.lazy_shadows.insert(ph_hash, spec);
+        self.extras.lazy_shadows.insert(ph_hash, spec);
         let vpath = self.file("svg", placeholder);
         let sw = (w_pt + 2.0 * spread_pt).max(0.5);
         let sh_h = (h_pt + 2.0 * spread_pt).max(0.5);
@@ -882,20 +885,18 @@ impl Gen<'_> {
 
     pub fn file(&mut self, ext: &str, data: Vec<u8>) -> String {
         let path = self.virt.insert_hashed(ext, data);
-        self.virt_keys.insert(path.clone());
+        self.extras.virt_keys.insert(path.clone());
         path
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn text_frame(&mut self, t: &TextFrame, place: &Place, x: &str, y: &str, fx: f64, fy: f64, rot: f64, scaled: bool, geom: Option<super::PageGeom>) {
-        let style_name = t.style.clone();
-        let st = match (&style_name, &t.set) {
-            (Some(n), s) => self.style_with(n, s.as_ref()),
-            (None, Some(s)) => self.style_with("", Some(s)),
-            (None, None) => "mt-base".to_string(),
+        let style_name = t.style.as_deref().unwrap_or("");
+        let st = match (&t.style, &t.set) {
+            (None, None) => self.names.base.clone(),
+            (_, set) => self.styled_with(style_name, set.as_ref()),
         };
-        let size = style_name.as_deref().map(|n| self.doc.design.style(n)).unwrap_or_else(|| self.doc.design.style("")).text.size;
+        let size = self.names.style(style_name).text.size;
         let size_pt = size.map_or(11.0, |s| s.resolve(11.0, 0.0));
         let (it, ir, ib, il) = insets_pt(t.inset.as_ref(), size_pt);
         let auto_w = place.w.is_none();
@@ -911,11 +912,11 @@ impl Gen<'_> {
 
         // The frame's paragraphs: its blocks, or its words with a blank line
         // between paragraphs. Those stay the frame's words, for the caret.
-        let blocks: Vec<Block> = if !t.blocks.is_empty() {
-            t.blocks.clone()
+        let blocks: Cow<[Block]> = if !t.blocks.is_empty() {
+            Cow::Borrowed(&t.blocks)
         } else {
             let frame = place.id.clone();
-            paragraphs(&content_of(&t.text, &t.content))
+            let paragraphs: Vec<Block> = paragraphs(&content_of(&t.text, &t.content))
                 .into_iter()
                 .enumerate()
                 .map(|(i, (base, content))| {
@@ -926,7 +927,8 @@ impl Gen<'_> {
                     }
                     Block::P(Para { id, content, ..Para::default() })
                 })
-                .collect()
+                .collect();
+            Cow::Owned(paragraphs)
         };
 
         let frame_w_pt = if !auto_w && t.columns.unwrap_or(1) <= 1 && !shrink && !fit_width && !scaled {
@@ -934,11 +936,12 @@ impl Gen<'_> {
         } else {
             None
         };
-        let saved_notes = self.notes.take();
+        let saved_notes = self.flowing.notes.take();
         let saved_hug = std::mem::replace(&mut self.hug, fit_width || auto_w);
-        let mut content = self.capture(|g2| g2.flow_with_width(&blocks, &st, shrink || fit_width || scaled, frame_w_pt));
+        let cx = FlowCx { style: st, scaled: shrink || fit_width || scaled, hug: self.hug, width_pt: frame_w_pt };
+        let mut content = self.capture(|g2| g2.flow_in(&blocks, &cx));
         self.hug = saved_hug;
-        self.notes = saved_notes;
+        self.flowing.notes = saved_notes;
         if let Some(cols) = t.columns.filter(|c| *c > 1) {
             content = format!("#columns({cols}, gutter: {})[{content}]", t.gutter.map(|g| g.typst()).unwrap_or_else(|| "12pt".into()));
         }
@@ -1056,12 +1059,11 @@ impl Gen<'_> {
         // up by the inset and the first line's top edge.
         let (y, fy) = match place.anchor.as_deref() {
             Some(a) if a.starts_with("baseline") => {
-                let resolved = style_name.as_deref().map(|n| self.doc.design.style(n)).unwrap_or_else(|| self.doc.design.style(""));
-                let resolved = match &t.set {
-                    Some(over) => resolved.with(over),
-                    None => resolved,
+                let own = self.names.style(style_name).clone();
+                let first = match &t.set {
+                    Some(over) => self.first_baseline(&own.with(over)),
+                    None => self.first_baseline(&own),
                 };
-                let first = self.first_baseline(&resolved);
                 (format!("({y} - {}pt)", num(it + first)), 0.0)
             }
             _ => (y.to_string(), fy),
@@ -1156,7 +1158,7 @@ impl Gen<'_> {
         let t: TextStyle = base.with(&l.style);
         let fams = {
             let f = self.families(&t);
-            let f = if f.is_empty() { self.families(&self.doc.design.style("").text) } else { f };
+            let f = if f.is_empty() { self.families(&self.names.base.style.text) } else { f };
             if f.is_empty() {
                 let mut fb = vec!["Libertinus Serif".to_string()];
                 fb.extend(self.fonts.families());
@@ -1232,11 +1234,11 @@ impl Gen<'_> {
             }
             _ => spec,
         };
-        match letter(&spec) {
+        match drawing(&spec, (op < 1.0).then_some(op.to_bits())) {
             Ok(out) => {
-                let svg = if op < 1.0 { svg_group(&out.svg, &format!(r#"opacity="{}""#, num(op))) } else { out.svg };
-                let path = self.file("svg", svg.into_bytes());
-                let image = format!("image({}, width: {}pt, height: {}pt)", str_lit(&path), num(out.width_pt), num(out.height_pt));
+                let image = format!("image({}, width: {}pt, height: {}pt)", str_lit(&out.file), num(out.width_pt), num(out.height_pt));
+                self.virt.insert_named(&out.file, out.svg);
+                self.extras.virt_keys.insert(out.file);
                 if l.path.is_some() {
                     // Placed by the path's own coordinates, in a box that ends where the drawing does.
                     let (ox, oy) = out.offset;
@@ -1273,7 +1275,7 @@ impl Gen<'_> {
         let ch = g.cell_h.map_or(cw, |c| c.resolve(11.0, 0.0));
         let span = {
             let mut t = match &g.style {
-                Some(n) if self.doc.design.styles.contains_key(n) => self.doc.design.style(n).text,
+                Some(n) if self.doc.design.styles.contains_key(n) => self.names.style(n).text.clone(),
                 Some(n) => self.doc.design.spans.get(n).cloned().unwrap_or_default(),
                 None => TextStyle::default(),
             };

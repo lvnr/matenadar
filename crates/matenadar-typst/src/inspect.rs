@@ -2,12 +2,16 @@
 //! back to the document node it came from.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use serde::Serialize;
 use typst::layout::{Frame, FrameItem, Point, Size, Transform};
 use typst::syntax::Span;
+use typst::text::TextItem;
+use typst::visualize::{Image, Shape};
 
-use crate::session::{Session, SpanLoc};
+use crate::generate::NodeRange;
+use crate::session::Session;
 
 /// A rectangle in points from the trim's top-left corner.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -62,7 +66,7 @@ pub struct Item {
 
 /// Every item on every page.
 pub fn items(s: &Session) -> Vec<Item> {
-    items_on_opts(s, 1..=s.layout().pages().len(), true)
+    items_on_opts(s, 1..=s.laid_out().len(), true)
 }
 
 /// The items on some pages (1-based; pages past the end are skipped).
@@ -70,18 +74,114 @@ pub fn items_on(s: &Session, pages: impl IntoIterator<Item = usize>) -> Vec<Item
     items_on_opts(s, pages, true)
 }
 
-/// Like [`items_on`], allowing callers (such as `check`) that don't inspect
-/// `ancestors` to skip per-item `Vec` allocations.
+/// Like [`items_on`], allowing callers that don't inspect `ancestors` to skip
+/// per-item `Vec` allocations.
 pub fn items_on_opts(s: &Session, pages: impl IntoIterator<Item = usize>, include_ancestors: bool) -> Vec<Item> {
     let mut out = Vec::new();
-    let all = s.layout().pages();
-    let spans = s.span_index();
     for page in pages {
-        if let Some(p) = page.checked_sub(1).and_then(|i| all.get(i)) {
-            walk(s, spans, &p.frame, Transform::identity(), None, page, include_ancestors, &mut out);
-        }
+        visit(s, page, &mut |f| out.push(f.item(s, page, include_ancestors)));
     }
     out
+}
+
+/// Something drawn on a page, as the layout has it: an [`Item`] before its
+/// words and its nodes' names are copied. Which nodes it belongs to is
+/// looked up when asked for.
+pub(crate) struct Found<'a> {
+    pub rect: Rect,
+    pub what: What<'a>,
+    pub span: Span,
+}
+
+pub(crate) enum What<'a> {
+    /// A glyph run and its baseline.
+    Text(&'a TextItem, f64),
+    /// An image and its placed size in points.
+    Image { image: &'a Image, w: f64, h: f64 },
+    Shape(&'a Shape),
+}
+
+impl<'a> Found<'a> {
+    /// Every node it belongs to, innermost first.
+    pub fn nodes(&self, s: &'a Session) -> impl Iterator<Item = &'a NodeRange> + use<'a> {
+        let at = s.world().locate_span(self.span).and_then(|loc| Some((s.program().map_for(loc.file)?, loc.offset)));
+        at.into_iter().flat_map(|(map, offset)| map.nodes_at(offset))
+    }
+
+    /// The innermost node that made it, and the innermost placed element it belongs to.
+    pub fn node_and_element(&self, s: &'a Session) -> (Option<&'a NodeRange>, Option<&'a NodeRange>) {
+        let mut nodes = self.nodes(s);
+        let node = nodes.next();
+        (node, node.filter(|n| n.placed).or_else(|| nodes.find(|n| n.placed)))
+    }
+
+    /// An image's size in pixels (none for a vector image).
+    pub fn pixels(&self, s: &Session) -> Option<(u32, u32)> {
+        let What::Image { image, .. } = self.what else { return None };
+        match image.kind() {
+            typst::visualize::ImageKind::Raster(r) => Some((r.width(), r.height())),
+            _ => crate::lazy_images::lookup(image, &s.program().extras.lazy_images).map(|spec| (spec.width, spec.height)),
+        }
+    }
+
+    fn item(&self, s: &'a Session, page: usize, include_ancestors: bool) -> Item {
+        let name = |n: &NodeRange| (n.id.clone(), n.kind);
+        let (node, element, ancestors) = if include_ancestors {
+            let nodes: Vec<&NodeRange> = self.nodes(s).collect();
+            (nodes.first().map(|n| name(n)), nodes.iter().find(|n| n.placed).map(|n| name(n)), nodes.into_iter().map(name).collect())
+        } else {
+            let (node, element) = self.node_and_element(s);
+            (node.map(name), element.map(name), Vec::new())
+        };
+        let kind = match self.what {
+            What::Text(text, baseline) => Kind::Text {
+                text: text.text.to_string(),
+                family: text.font.info().family.clone(),
+                size: text.size.to_pt(),
+                missing: lacks_glyph(text),
+                baseline,
+                fill: text.fill.clone(),
+            },
+            What::Image { image, w, h } => Kind::Image { px: self.pixels(s), w, h, image: image.clone() },
+            What::Shape(shape) => Kind::Shape { paints: paints(shape).cloned().collect() },
+        };
+        Item { page, rect: self.rect, kind, span: self.span, node, element, ancestors }
+    }
+}
+
+/// Whether the font has no glyph for some of a run's text (`.notdef`).
+pub(crate) fn lacks_glyph(text: &TextItem) -> bool {
+    text.glyphs.iter().any(|g| g.id == 0)
+}
+
+/// The paints a shape is drawn with (fill, stroke).
+pub(crate) fn paints(shape: &Shape) -> impl Iterator<Item = &typst::visualize::Paint> {
+    shape.fill.iter().chain(shape.stroke.iter().map(|s| &s.paint))
+}
+
+/// Everything drawn on a page (1-based), in the order it is drawn; nothing
+/// for a page past the end.
+pub(crate) fn visit<'a>(s: &'a Session, page: usize, f: &mut dyn FnMut(Found<'a>)) {
+    if let Some(p) = page.checked_sub(1).and_then(|i| s.laid_out().get(i)) {
+        walk(&p.frame, Transform::identity(), None, f);
+    }
+}
+
+/// The extent on a page of what belongs to a node, if anything does.
+pub(crate) fn rect_of(s: &Session, page: usize, id: &str) -> Option<Rect> {
+    let mut out: Option<Rect> = None;
+    visit(s, page, &mut |f| {
+        if f.nodes(s).any(|n| n.id == id) {
+            out = Some(out.map_or(f.rect, |r| r.union(f.rect)));
+        }
+    });
+    out
+}
+
+/// Whether anything in the generated program belongs to a node of this id:
+/// if not, nothing on any page does.
+pub(crate) fn is_drawn(s: &Session, id: &str) -> bool {
+    s.program().maps().any(|(_, m)| m.nodes().iter().any(|n| n.id == id))
 }
 
 impl Rect {
@@ -96,38 +196,11 @@ impl Rect {
     pub fn join(self, o: Rect) -> Rect {
         self.union(o)
     }
-}
 
-#[allow(clippy::type_complexity)]
-fn resolve_span(
-    s: &Session,
-    spans: &HashMap<Span, SpanLoc>,
-    span: Span,
-    include_ancestors: bool,
-) -> (Option<(String, &'static str)>, Option<(String, &'static str)>, Vec<(String, &'static str)>) {
-    let Some(loc) = spans.get(&span) else {
-        return (None, None, Vec::new());
-    };
-    let Some(map) = s.generated().map_for(loc.file) else {
-        return (None, None, Vec::new());
-    };
-    let mut node = None;
-    let mut element = None;
-    let mut ancestors = Vec::new();
-    for n in map.nodes_at(loc.offset) {
-        if node.is_none() {
-            node = Some((n.id.clone(), n.kind));
-        }
-        if element.is_none() && n.placed {
-            element = Some((n.id.clone(), n.kind));
-        }
-        if include_ancestors {
-            ancestors.push((n.id.clone(), n.kind));
-        } else if node.is_some() && element.is_some() {
-            break;
-        }
+    /// To hundredths of a point.
+    fn rounded(self) -> Rect {
+        Rect { x0: r2(self.x0), y0: r2(self.y0), x1: r2(self.x1), y1: r2(self.y1) }
     }
-    (node, element, ancestors)
 }
 
 fn corners(at: Point, size: Size, ts: Transform) -> Rect {
@@ -147,19 +220,9 @@ fn cut(rect: Rect, clip: Option<Rect>) -> Option<Rect> {
     (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
 }
 
-/// The items in a frame, in page coordinates; a group that clips (a cropped
+/// What a frame draws, in page coordinates; a group that clips (a cropped
 /// picture, a clipped frame) cuts what is inside it to its own bounds.
-#[allow(clippy::too_many_arguments)]
-fn walk(
-    s: &Session,
-    spans: &HashMap<Span, SpanLoc>,
-    frame: &Frame,
-    ts: Transform,
-    clip: Option<Rect>,
-    page: usize,
-    include_ancestors: bool,
-    out: &mut Vec<Item>,
-) {
+fn walk<'a>(frame: &'a Frame, ts: Transform, clip: Option<Rect>, f: &mut dyn FnMut(Found<'a>)) {
     for (pos, item) in frame.items() {
         match item {
             FrameItem::Group(group) => {
@@ -171,7 +234,7 @@ fn walk(
                     },
                     None => clip,
                 };
-                walk(s, spans, &group.frame, ts, clip, page, include_ancestors, out);
+                walk(&group.frame, ts, clip, f);
             }
             FrameItem::Text(text) => {
                 let width = text.glyphs.iter().map(|g| g.x_advance.at(text.size)).sum::<typst::layout::Abs>();
@@ -180,45 +243,20 @@ fn walk(
                 let top = Point::new(pos.x, pos.y - metrics.ascender.at(size));
                 let Some(rect) = cut(corners(top, Size::new(width, metrics.ascender.at(size) - metrics.descender.at(size)), ts), clip) else { continue };
                 let span = text.glyphs.first().map(|g| g.span.0).unwrap_or(Span::detached());
-                let missing = text.glyphs.iter().any(|g| g.id == 0);
-                let (node, element, ancestors) = resolve_span(s, spans, span, include_ancestors);
-                out.push(Item {
-                    page,
-                    rect,
-                    kind: Kind::Text {
-                        text: text.text.to_string(),
-                        family: text.font.info().family.clone(),
-                        size: size.to_pt(),
-                        missing,
-                        baseline: Point::new(pos.x, pos.y).transform(ts).y.to_pt(),
-                        fill: text.fill.clone(),
-                    },
-                    span,
-                    node,
-                    element,
-                    ancestors,
-                });
+                f(Found { rect, what: What::Text(text, Point::new(pos.x, pos.y).transform(ts).y.to_pt()), span });
             }
             FrameItem::Image(image, size, span) => {
-                let px = match image.kind() {
-                    typst::visualize::ImageKind::Raster(r) => Some((r.width(), r.height())),
-                    _ => crate::lazy_images::lookup(image, &s.generated().lazy_images).map(|spec| (spec.width, spec.height)),
-                };
                 let drawn = corners(*pos, *size, ts);
                 // The placed size, after any scaling of the groups above it (all of it, cropped or not).
                 let (w, h) = (drawn.x1 - drawn.x0, drawn.y1 - drawn.y0);
                 let (w, h) = if is_rotated(ts) { (size.x.to_pt() * scale_of(ts), size.y.to_pt() * scale_of(ts)) } else { (w, h) };
                 let Some(rect) = cut(drawn, clip) else { continue };
-                let kind = Kind::Image { px, w, h, image: image.clone() };
-                let (node, element, ancestors) = resolve_span(s, spans, *span, include_ancestors);
-                out.push(Item { page, rect, kind, span: *span, node, element, ancestors });
+                f(Found { rect, what: What::Image { image, w, h }, span: *span });
             }
             FrameItem::Shape(shape, span) => {
                 let b = fast_shape_bbox(shape);
                 let Some(rect) = cut(corners(*pos + b.min, Size::new(b.max.x - b.min.x, b.max.y - b.min.y), ts), clip) else { continue };
-                let paints = shape.fill.iter().cloned().chain(shape.stroke.iter().map(|s| s.paint.clone())).collect();
-                let (node, element, ancestors) = resolve_span(s, spans, *span, include_ancestors);
-                out.push(Item { page, rect, kind: Kind::Shape { paints }, span: *span, node, element, ancestors });
+                f(Found { rect, what: What::Shape(shape), span: *span });
             }
             _ => {}
         }
@@ -373,7 +411,7 @@ pub fn report(s: &Session) -> Vec<PageReport> {
 /// the end are skipped), or of every page when `wanted` is None. Only those
 /// pages are walked, so asking after one page of a long book costs one page.
 pub fn report_on(s: &Session, wanted: Option<&[usize]>) -> Vec<PageReport> {
-    let all = s.layout().pages();
+    let all = s.laid_out();
     let numbers: Vec<usize> = match wanted {
         Some(w) => {
             let mut v: Vec<usize> = w.iter().copied().filter(|&n| n >= 1 && n <= all.len()).collect();
@@ -390,28 +428,60 @@ pub fn report_on(s: &Session, wanted: Option<&[usize]>) -> Vec<PageReport> {
             PageReport { page: n, label: p.number.to_string(), width: p.frame.width().to_pt(), height: p.frame.height().to_pt(), nodes: Vec::new() }
         })
         .collect();
-    let mut page_indices: Vec<HashMap<String, usize>> = vec![HashMap::new(); pages.len()];
-    for item in items_on(s, numbers.iter().copied()) {
-        let Ok(i) = numbers.binary_search(&item.page) else { continue };
-        let page = &mut pages[i];
-        let idx_map = &mut page_indices[i];
-        // Outermost first, so frames come before what is in them.
-        for (id, kind) in item.ancestors.iter().rev() {
-            if let Some(&pos) = idx_map.get(id) {
-                page.nodes[pos].rect = page.nodes[pos].rect.union(item.rect);
-            } else {
-                let pos = page.nodes.len();
-                idx_map.insert(id.clone(), pos);
-                page.nodes.push(Placed { id: id.clone(), kind, rect: item.rect });
+    for page in &mut pages {
+        // Where each node is in the page's list.
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        let mut nodes: Vec<&NodeRange> = Vec::new();
+        visit(s, page.page, &mut |f| {
+            nodes.clear();
+            nodes.extend(f.nodes(s));
+            // Outermost first, so frames come before what is in them.
+            for n in nodes.iter().rev() {
+                match at.entry(&n.id) {
+                    Entry::Occupied(e) => {
+                        let placed = &mut page.nodes[*e.get()];
+                        placed.rect = placed.rect.union(f.rect);
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert(page.nodes.len());
+                        page.nodes.push(Placed { id: n.id.clone(), kind: n.kind, rect: f.rect });
+                    }
+                }
             }
-        }
+        });
     }
     for p in &mut pages {
         for n in &mut p.nodes {
-            n.rect = Rect { x0: r2(n.rect.x0), y0: r2(n.rect.y0), x1: r2(n.rect.x1), y1: r2(n.rect.y1) };
+            n.rect = n.rect.rounded();
         }
     }
     pages
+}
+
+/// Whether a page has a picture on it, or words over a hundredth of it, by what `report` says of it.
+pub(crate) fn has_content(s: &Session, page: usize) -> bool {
+    let Some(p) = page.checked_sub(1).and_then(|i| s.laid_out().get(i)) else { return false };
+    let enough = 0.01 * (p.frame.width().to_pt() * p.frame.height().to_pt());
+    // Each node's extent so far, which only grows: the first that is enough settles it.
+    let mut found = false;
+    let mut seen: HashMap<&str, (&'static str, Rect)> = HashMap::new();
+    let mut nodes: Vec<&NodeRange> = Vec::new();
+    visit(s, page, &mut |f| {
+        if found {
+            return;
+        }
+        nodes.clear();
+        nodes.extend(f.nodes(s));
+        for n in nodes.iter().rev() {
+            let (kind, rect) = seen.entry(&n.id).and_modify(|(_, r)| *r = r.union(f.rect)).or_insert((n.kind, f.rect));
+            found |= match *kind {
+                "image" | "svg" => true,
+                "p" | "h" | "text" => rect.rounded().area() >= enough,
+                _ => false,
+            };
+        }
+    });
+    found
 }
 
 fn r2(v: f64) -> f64 {

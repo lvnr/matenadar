@@ -13,15 +13,21 @@
 
 mod css;
 mod live;
+mod pictures;
 mod xhtml;
 mod zip;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use matenadar_model::{Document, Item};
 use matenadar_typst::{Fonts, Paths, Session};
+use typst::foundations::Bytes;
+
+use pictures::{Job, Pictures};
+use zip::Entry;
 
 pub use css::class;
 
@@ -71,7 +77,7 @@ impl Default for Options {
 pub(crate) struct Asset {
     pub href: String,
     pub media: &'static str,
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub properties: Option<&'static str>,
 }
 
@@ -84,7 +90,7 @@ pub(crate) struct Assets {
 }
 
 impl Assets {
-    pub fn add(&mut self, key: &str, stem: &str, ext: &str, data: Vec<u8>) -> String {
+    pub fn add(&mut self, key: &str, stem: &str, ext: &str, data: Bytes) -> String {
         if let Some(h) = self.seen.get(key) {
             return h.clone();
         }
@@ -134,174 +140,191 @@ pub fn build(doc: &Document, paths: &Paths, opts: &Options) -> Result<Vec<u8>, S
     build_from(&session, paths, fonts, &opts)
 }
 
+/// `f` of each item, in their order; at the same time where there are threads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn each<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
+    use rayon::prelude::*;
+    items.into_par_iter().map(f).collect()
+}
+
+/// `f` of each item, in their order.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn each<T, R>(items: Vec<T>, f: impl Fn(T) -> R) -> Vec<R> {
+    items.into_iter().map(f).collect()
+}
+
+/// A book's chapters and files as they are written.
+struct Book {
+    chapters: Vec<Chapter>,
+    assets: Assets,
+    /// The cover picture's href.
+    cover: Option<String>,
+}
+
+impl Book {
+    /// A book with nothing in it but the cover it was given, if any.
+    fn new(cover: &Option<(Bytes, String)>) -> Self {
+        let mut assets = Assets::default();
+        let cover = cover.as_ref().map(|(data, ext)| assets.add("cover", "images/cover", ext, data.clone()));
+        Book { chapters: Vec::new(), assets, cover }
+    }
+}
+
 /// The EPUB file for a laid-out session, its pictures read from the
 /// session's files and its faces from `fonts`.
 pub fn build_from(session: &Session, paths: &Paths, fonts: Arc<Fonts>, opts: &Options) -> Result<Vec<u8>, String> {
     let doc = session.document();
-    let mut assets = Assets::default();
     let css = css::Css::new(doc);
-    let mut chapters = Vec::new();
-    let mut cover: Option<String> = None;
-    if let Some((data, ext)) = &opts.cover_data {
-        cover = Some(assets.add("cover", "images/cover", ext, data.clone()));
-    }
+    let cover = opts.cover_data.as_ref().map(|(data, ext)| (Bytes::new(data.clone()), ext.clone()));
     let mut faces = live::Faces::default();
-    let page_texts = PageTexts::new(session);
-
-    match opts.layout {
-        Layout::Fixed => {
-            // With live text the page pictures have no words, so the cover is
-            // the first page drawn whole.
-            if cover.is_none() && opts.live_text && session.page_count() > 0 {
-                let (data, _) = page_jpeg(session, 1, opts.dpi, None)?;
-                cover = Some(assets.add("cover", "images/cover", "jpg", data));
-            }
-            // The pictures' descriptions, page by page, for pages whose words are live.
-            let mut alts: HashMap<usize, Vec<String>> = HashMap::new();
-            if opts.live_text {
-                fn collect_alts(frame: &typst::layout::Frame, out: &mut Vec<String>) {
-                    for (_, item) in frame.items() {
-                        match item {
-                            typst::layout::FrameItem::Group(g) => collect_alts(&g.frame, out),
-                            typst::layout::FrameItem::Image(img, _, _) => {
-                                if let Some(a) = img.alt().filter(|a| !a.trim().is_empty()) {
-                                    out.push(a.to_string());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                for (i, page) in session.layout().pages().iter().enumerate() {
-                    let mut list = Vec::new();
-                    collect_alts(&page.frame, &mut list);
-                    if !list.is_empty() {
-                        alts.insert(i + 1, list);
-                    }
-                }
-            }
-            let rendered: Vec<(usize, Vec<u8>, (u32, u32))> = {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    use rayon::prelude::*;
-                    (1..=session.page_count())
-                        .into_par_iter()
-                        .map(|page| {
-                            let drop: Option<&dyn Fn(&typst::text::TextItem) -> bool> = if opts.live_text { Some(&live::live) } else { None };
-                            let (data, size) = page_jpeg(session, page, opts.dpi, drop)?;
-                            Ok((page, data, size))
-                        })
-                        .collect::<Result<Vec<_>, String>>()?
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    (1..=session.page_count())
-                        .map(|page| {
-                            let drop: Option<&dyn Fn(&typst::text::TextItem) -> bool> = if opts.live_text { Some(&live::live) } else { None };
-                            let (data, size) = page_jpeg(session, page, opts.dpi, drop)?;
-                            Ok((page, data, size))
-                        })
-                        .collect::<Result<Vec<_>, String>>()?
-                }
-            };
-            for (page, data, (w, h)) in rendered {
-                let href = assets.add(&format!("page:{page}"), "images/page", "jpg", data);
-                if cover.is_none() && !opts.live_text {
-                    cover = Some(href.clone());
-                }
-                let body = if opts.live_text {
-                    let alt = alts.get(&page).map(|a| a.join(" ")).unwrap_or_default();
-                    live::page(session, page, &href, (w, h), &alt, &mut faces, &mut assets)
-                } else {
-                    format!(
-                        "<div class=\"page\"><img src=\"{href}\" alt=\"{}\" style=\"width: {w}px; height: {h}px\"/></div>",
-                        xhtml::esc(&page_texts.get(page))
-                    )
-                };
-                chapters.push(Chapter {
-                    file: format!("page-{page:03}.xhtml"),
-                    title: format!("Page {page}"),
-                    body,
-                    headings: Vec::new(),
-                    viewport: Some((w, h)),
-                    spread: Some(if page % 2 == 1 { "page-spread-right" } else { "page-spread-left" }),
-                });
-            }
-        }
+    let texts = PageTexts::new(session);
+    let mut book = match opts.layout {
+        Layout::Fixed => fixed(session, opts, Book::new(&cover), &texts, &mut faces)?,
         Layout::Reflowable => {
-            let mut w = xhtml::Writer::new(doc, &css, session, paths, fonts.clone(), opts.dpi);
-            for (i, item) in doc.content.iter().enumerate() {
-                match item {
-                    Item::Section(s) => {
-                        let file = format!("{}.xhtml", file_stem("s", &s.id, i));
-                        let (body, headings) = w.section(s, &file, &mut assets);
-                        // A section with no title and no listed heading (a half-title, a title page, a copyright
-                        // page, a contents page whose heading is unlisted) has no entry in the reader's contents, as
-                        // it has none in the print outline; its file takes the book's title. Until 0.4.2 each was
-                        // listed as "Section N".
-                        let title = s.title.clone().or_else(|| headings.first().map(|h| h.2.clone())).unwrap_or_default();
-                        chapters.push(Chapter { file, title, body, headings, viewport: None, spread: None });
-                    }
-                    Item::Spread(sp) => {
-                        // Both pages as one wide picture, as the reader sees them open.
-                        let Some((page, _, _)) = session.position(&sp.id) else { continue };
-                        let (Some(left), Some(right)) = (session.rgb(page, opts.dpi, None), session.rgb(page + 1, opts.dpi, None)) else { continue };
-                        let data = side_by_side(left, right)?;
-                        let href = assets.add(&format!("spread:{page}"), "images/spread", "jpg", data);
-                        let alt = sp.alt.clone().unwrap_or_else(|| format!("{} {}", page_texts.get(page), page_texts.get(page + 1)).trim().to_string());
-                        chapters.push(Chapter {
-                            file: format!("{}.xhtml", file_stem("p", &sp.id, i)),
-                            title: sp.title.clone().unwrap_or_default(),
-                            body: format!("<div class=\"page spread\"><img src=\"{href}\" alt=\"{}\"/></div>", xhtml::esc(&alt)),
-                            headings: Vec::new(),
-                            viewport: None,
-                            spread: None,
-                        });
-                    }
-                    Item::Page(p) => {
-                        let Some((first, _, _)) = session.position(&p.id) else { continue };
-                        // A repeated page is laid out once per time, one after another.
-                        let times = p.repeat.as_ref().map_or(1, |r| r.times());
-                        for k in 0..times {
-                            let page = first + k;
-                            let (data, _) = page_jpeg(session, page, opts.dpi, None)?;
-                            let href = assets.add(&format!("page:{page}"), "images/page", "jpg", data);
-                            if i == 0 && k == 0 && cover.is_none() {
-                                cover = Some(href.clone());
-                            }
-                            let text = page_texts.get(page);
-                            let stem = file_stem("p", &p.id, i);
-                            chapters.push(Chapter {
-                                file: if k == 0 { format!("{stem}.xhtml") } else { format!("{stem}-{}.xhtml", k + 1) },
-                                title: p.title.clone().unwrap_or_default(),
-                                body: format!("<div class=\"page\"><img src=\"{href}\" alt=\"{}\"/></div>", xhtml::esc(&text)),
-                                headings: Vec::new(),
-                                viewport: None,
-                                spread: None,
-                            });
-                        }
-                    }
-                }
-            }
+            let mut pictures = Pictures::new(session, paths, fonts.clone(), opts.dpi);
+            let book = reflowable(session, Book::new(&cover), &css, &texts, &mut pictures)?;
+            if pictures.make_wanted() { reflowable(session, Book::new(&cover), &css, &texts, &mut pictures)? } else { book }
         }
-    }
+    };
 
     // Fonts, when asked for.
     let mut font_css = String::new();
     if opts.embed_fonts {
-        font_css = embed_fonts(doc, &fonts, &mut assets);
+        font_css = embed_fonts(doc, &fonts, &mut book.assets);
     }
     font_css.push_str(&faces.css);
     let stylesheet = format!(
         "@charset \"utf-8\";\n@namespace epub \"http://www.idpf.org/2007/ops\";\n{font_css}{}",
         css.sheet(&xhtml::drop_cap_rules(doc, &css))
     );
-    if let Some(c) = &cover
-        && let Some(a) = assets.list.iter_mut().find(|a| &a.href == c)
+    if let Some(c) = &book.cover
+        && let Some(a) = book.assets.list.iter_mut().find(|a| &a.href == c)
     {
         a.properties = Some("cover-image");
     }
-    Ok(package(doc, opts, &chapters, &assets, &stylesheet, cover.as_deref()))
+    Ok(package(doc, opts, &book.chapters, &book.assets, &stylesheet, book.cover.as_deref()))
+}
+
+/// Every page as laid out for print.
+fn fixed(session: &Session, opts: &Options, mut book: Book, texts: &PageTexts, faces: &mut live::Faces) -> Result<Book, String> {
+    // The pictures' descriptions, page by page, for pages whose words are live.
+    let mut alts: HashMap<usize, Vec<String>> = HashMap::new();
+    if opts.live_text {
+        fn collect_alts(frame: &typst::layout::Frame, out: &mut Vec<String>) {
+            for (_, item) in frame.items() {
+                match item {
+                    typst::layout::FrameItem::Group(g) => collect_alts(&g.frame, out),
+                    typst::layout::FrameItem::Image(img, _, _) => {
+                        if let Some(a) = img.alt().filter(|a| !a.trim().is_empty()) {
+                            out.push(a.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (i, page) in session.layout().pages().iter().enumerate() {
+            let mut list = Vec::new();
+            collect_alts(&page.frame, &mut list);
+            if !list.is_empty() {
+                alts.insert(i + 1, list);
+            }
+        }
+    }
+    // With live text the page pictures have no words, so the cover is
+    // the first page drawn whole.
+    let cover = (book.cover.is_none() && opts.live_text && session.page_count() > 0).then_some((1, false));
+    let pages = cover.into_iter().chain((1..=session.page_count()).map(|page| (page, opts.live_text))).collect();
+    let mut drawn = each(pages, |(page, live)| page_jpeg(session, page, opts.dpi, live)).into_iter();
+    if cover.is_some()
+        && let Some(first) = drawn.next()
+    {
+        book.cover = Some(book.assets.add("cover", "images/cover", "jpg", Bytes::new(first?.0)));
+    }
+    for (page, drawn) in (1..).zip(drawn) {
+        let (data, (w, h)) = drawn?;
+        let href = book.assets.add(&format!("page:{page}"), "images/page", "jpg", Bytes::new(data));
+        if book.cover.is_none() && !opts.live_text {
+            book.cover = Some(href.clone());
+        }
+        let body = if opts.live_text {
+            let alt = alts.get(&page).map(|a| a.join(" ")).unwrap_or_default();
+            live::page(session, page, &href, (w, h), &alt, faces, &mut book.assets)
+        } else {
+            format!(
+                "<div class=\"page\"><img src=\"{href}\" alt=\"{}\" style=\"width: {w}px; height: {h}px\"/></div>",
+                xhtml::esc(&texts.get(page))
+            )
+        };
+        book.chapters.push(Chapter {
+            file: format!("page-{page:03}.xhtml"),
+            title: format!("Page {page}"),
+            body,
+            headings: Vec::new(),
+            viewport: Some((w, h)),
+            spread: Some(if page % 2 == 1 { "page-spread-right" } else { "page-spread-left" }),
+        });
+    }
+    Ok(book)
+}
+
+/// Every section as a chapter, and every page and spread as a picture.
+fn reflowable<'a>(session: &'a Session, mut book: Book, css: &css::Css, texts: &PageTexts, pictures: &mut Pictures<'a>) -> Result<Book, String> {
+    let doc = session.document();
+    let mut w = xhtml::Writer::new(doc, css, session);
+    for (i, item) in doc.content.iter().enumerate() {
+        match item {
+            Item::Section(s) => {
+                let file = format!("{}.xhtml", file_stem("s", &s.id, i));
+                let (body, headings) = w.section(s, &mut xhtml::Files { assets: &mut book.assets, pictures });
+                // A section with no title and no listed heading (a half-title, a title page, a copyright
+                // page, a contents page whose heading is unlisted) has no entry in the reader's contents, as
+                // it has none in the print outline; its file takes the book's title. Until 0.4.2 each was
+                // listed as "Section N".
+                let title = s.title.clone().or_else(|| headings.first().map(|h| h.2.clone())).unwrap_or_default();
+                book.chapters.push(Chapter { file, title, body, headings, viewport: None, spread: None });
+            }
+            Item::Spread(sp) => {
+                // Both pages as one wide picture, as the reader sees them open.
+                let Some((page, _, _)) = session.position(&sp.id) else { continue };
+                let Some((data, ext)) = pictures.get(Job::Spread(page))? else { continue };
+                let href = book.assets.add(&format!("spread:{page}"), "images/spread", ext, data);
+                let alt = sp.alt.clone().unwrap_or_else(|| format!("{} {}", texts.get(page), texts.get(page + 1)).trim().to_string());
+                book.chapters.push(Chapter {
+                    file: format!("{}.xhtml", file_stem("p", &sp.id, i)),
+                    title: sp.title.clone().unwrap_or_default(),
+                    body: format!("<div class=\"page spread\"><img src=\"{href}\" alt=\"{}\"/></div>", xhtml::esc(&alt)),
+                    headings: Vec::new(),
+                    viewport: None,
+                    spread: None,
+                });
+            }
+            Item::Page(p) => {
+                let Some((first, _, _)) = session.position(&p.id) else { continue };
+                // A repeated page is laid out once per time, one after another.
+                let times = p.repeat.as_ref().map_or(1, |r| r.times());
+                for k in 0..times {
+                    let page = first + k;
+                    let Some((data, ext)) = pictures.get(Job::Page(page))? else { continue };
+                    let href = book.assets.add(&format!("page:{page}"), "images/page", ext, data);
+                    if i == 0 && k == 0 && book.cover.is_none() {
+                        book.cover = Some(href.clone());
+                    }
+                    let text = texts.get(page);
+                    let stem = file_stem("p", &p.id, i);
+                    book.chapters.push(Chapter {
+                        file: if k == 0 { format!("{stem}.xhtml") } else { format!("{stem}-{}.xhtml", k + 1) },
+                        title: p.title.clone().unwrap_or_default(),
+                        body: format!("<div class=\"page\"><img src=\"{href}\" alt=\"{}\"/></div>", xhtml::esc(&text)),
+                        headings: Vec::new(),
+                        viewport: None,
+                        spread: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(book)
 }
 
 /// Each page's text, for its picture's description, read in one pass.
@@ -353,37 +376,27 @@ impl<'a> PageTexts<'a> {
     }
 }
 
-/// A page drawn on white as a JPEG, and its size in pixels.
-fn page_jpeg(session: &Session, page: usize, dpi: f32, drop: Option<&dyn Fn(&typst::text::TextItem) -> bool>) -> Result<(Vec<u8>, (u32, u32)), String> {
-    let (w, h, rgb) = session.rgb(page, dpi, drop).ok_or("a page could not be drawn")?;
-    let img = image::RgbImage::from_raw(w, h, rgb).ok_or("a page's pixels")?;
-    let mut out = Vec::new();
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-    img.write_with_encoder(enc).map_err(|e| e.to_string())?;
-    Ok((out, (w, h)))
+/// A page drawn on white as a JPEG, and its size in pixels; `live`, without the
+/// words that are set over it as text.
+fn page_jpeg(session: &Session, page: usize, dpi: f32, live: bool) -> Result<(Vec<u8>, (u32, u32)), String> {
+    let drawn = if live { session.jpeg_without(page, dpi, 90, &live::live) } else { session.jpeg(page, dpi, false, 90, false) };
+    let (w, h, data) = drawn.ok_or("a page could not be drawn")?;
+    Ok((data, (w, h)))
 }
 
-/// Two pages' pixels (RGB) side by side, as one JPEG.
+/// Two pages' pixels (RGB) side by side on white, as one JPEG.
 fn side_by_side(left: (u32, u32, Vec<u8>), right: (u32, u32, Vec<u8>)) -> Result<Vec<u8>, String> {
-    let l = image::RgbImage::from_raw(left.0, left.1, left.2).ok_or("a page's pixels")?;
-    let r = image::RgbImage::from_raw(right.0, right.1, right.2).ok_or("a page's pixels")?;
-    let mut both = image::RgbImage::from_pixel(l.width() + r.width(), l.height().max(r.height()), image::Rgb([255, 255, 255]));
-    image::imageops::replace(&mut both, &l, 0, 0);
-    image::imageops::replace(&mut both, &r, l.width() as i64, 0);
-    let mut out = Vec::new();
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-    both.write_with_encoder(enc).map_err(|e| e.to_string())?;
-    Ok(out)
-}
-
-/// A PNG as JPEG, and its size in pixels.
-pub(crate) fn jpeg(png: &[u8]) -> Result<(Vec<u8>, (u32, u32)), String> {
-    let img = image::load_from_memory(png).map_err(|e| e.to_string())?.to_rgb8();
-    let size = (img.width(), img.height());
-    let mut out = Vec::new();
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-    img.write_with_encoder(enc).map_err(|e| e.to_string())?;
-    Ok((out, size))
+    let (width, height) = (left.0 + right.0, left.1.max(right.1));
+    let mut both = vec![255; 3 * width as usize * height as usize];
+    for (y, row) in both.chunks_exact_mut(3 * width as usize).enumerate() {
+        let (l, r) = row.split_at_mut(3 * left.0 as usize);
+        for (side, (_, _, pixels)) in [(l, &left), (r, &right)] {
+            if let Some(from) = pixels.chunks_exact(side.len()).nth(y) {
+                side.copy_from_slice(from);
+            }
+        }
+    }
+    matenadar_typst::jpeg::encode_rgb(width, height, &both, 90).map_err(|e| e.to_string())
 }
 
 /// A file name from a prefix, an id and a position (ids may hold any letters).
@@ -424,7 +437,9 @@ fn embed_fonts(doc: &Document, fonts: &Fonts, assets: &mut Assets) -> String {
         want(s, &base);
     }
     let mut css = String::new();
-    // One rule per file and style, with the weights it serves.
+    // One rule per file and style, with the weights it serves; a family's
+    // files in the order they are first wanted.
+    let mut files: Vec<usize> = Vec::new();
     let mut rules: BTreeMap<(String, usize, bool), (Vec<u16>, String)> = BTreeMap::new();
     for (family, weight, italic) in wanted {
         let Some(font) = fonts.select(&family, weight, italic) else { continue };
@@ -434,10 +449,14 @@ fn embed_fonts(doc: &Document, fonts: &Fonts, assets: &mut Assets) -> String {
         let data = font.data();
         let key = data.as_slice().as_ptr() as usize;
         let ext = if data.as_slice().starts_with(b"OTTO") { "otf" } else { "ttf" };
-        let href = assets.add(&format!("font:{key}"), "fonts/font", ext, data.as_slice().to_vec());
+        let href = assets.add(&format!("font:{key}"), "fonts/font", ext, data.clone());
+        let file = files.iter().position(|f| *f == key).unwrap_or_else(|| {
+            files.push(key);
+            files.len() - 1
+        });
         // A static font serves its own weight; a variable one, every weight asked of it.
         let own = font.info().variant.weight.to_number();
-        let rule = rules.entry((family.clone(), key, italic)).or_insert((Vec::new(), href));
+        let rule = rules.entry((family.clone(), file, italic)).or_insert((Vec::new(), href));
         rule.0.push(if font.info().flags.contains(typst::text::FontFlags::VARIABLE) { weight } else { own });
     }
     for ((family, _, italic), (weights, href)) in rules {
@@ -455,17 +474,12 @@ fn package(doc: &Document, opts: &Options, chapters: &[Chapter], assets: &Assets
     let lang = doc.meta.lang.clone().unwrap_or_else(|| "en".into());
     let title = if doc.meta.title.trim().is_empty() { "Untitled".to_string() } else { doc.meta.title.clone() };
     let fixed = opts.layout == Layout::Fixed;
-    let mut zip = zip::Zip::new();
-    zip.stored("mimetype", b"application/epub+zip");
-    zip.deflated(
-        "META-INF/container.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles><rootfile full-path="OEBPS/package.opf" media-type="application/oebps-package+xml"/></rootfiles>
-</container>
-"#,
-    );
-    zip.deflated("OEBPS/style.css", stylesheet.as_bytes());
+    // The files in their order, the mimetype first: each one's name, what it holds and whether to compress it.
+    let mut files: Vec<(String, Cow<[u8]>, bool)> = vec![
+        ("mimetype".into(), Cow::Borrowed(b"application/epub+zip"), false),
+        ("META-INF/container.xml".into(), Cow::Borrowed(CONTAINER.as_bytes()), true),
+        ("OEBPS/style.css".into(), Cow::Borrowed(stylesheet.as_bytes()), true),
+    ];
 
     for c in chapters {
         let head = match c.viewport {
@@ -477,7 +491,7 @@ fn package(doc: &Document, opts: &Options, chapters: &[Chapter], assets: &Assets
             xhtml::esc(if c.title.is_empty() { &title } else { &c.title }),
             c.body
         );
-        zip.deflated(&format!("OEBPS/{}", c.file), page.as_bytes());
+        files.push((format!("OEBPS/{}", c.file), page.into_bytes().into(), true));
     }
 
     // The contents.
@@ -501,14 +515,11 @@ fn package(doc: &Document, opts: &Options, chapters: &[Chapter], assets: &Assets
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang}\" lang=\"{lang}\">\n<head><meta charset=\"utf-8\"/><title>{t}</title><link rel=\"stylesheet\" type=\"text/css\" href=\"style.css\"/></head>\n<body>\n<nav epub:type=\"toc\" id=\"toc\"><h1>{t}</h1>\n<ol>\n{nav}</ol></nav>\n</body>\n</html>\n",
         t = xhtml::esc(&title)
     );
-    zip.deflated("OEBPS/nav.xhtml", nav_doc.as_bytes());
+    files.push(("OEBPS/nav.xhtml".into(), nav_doc.into_bytes().into(), true));
 
     for a in &assets.list {
-        if a.media.starts_with("image/jpeg") || a.media.starts_with("image/png") || a.media.starts_with("font/") {
-            zip.stored(&format!("OEBPS/{}", a.href), &a.data);
-        } else {
-            zip.deflated(&format!("OEBPS/{}", a.href), &a.data);
-        }
+        let stored = a.media.starts_with("image/jpeg") || a.media.starts_with("image/png") || a.media.starts_with("font/");
+        files.push((format!("OEBPS/{}", a.href), a.data.as_slice().into(), !stored));
     }
 
     let mut manifest = String::from("<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n<item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>\n");
@@ -551,9 +562,15 @@ fn package(doc: &Document, opts: &Options, chapters: &[Chapter], assets: &Assets
         title = xhtml::esc(&title),
         modified = opts.modified.clone().unwrap_or_else(now_utc),
     );
-    zip.deflated("OEBPS/package.opf", opf.as_bytes());
-    zip.finish()
+    files.push(("OEBPS/package.opf".into(), opf.into_bytes().into(), true));
+    zip::archive(&each(files, |(name, data, compress)| if compress { Entry::deflated(name, data) } else { Entry::stored(name, data) }))
 }
+
+const CONTAINER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/package.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>
+"#;
 
 /// A name-based identifier: the same title and author give the same one.
 fn uuid_from(text: &str) -> String {

@@ -1,18 +1,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use typst::diag::{FileError, FileResult};
 use typst::foundations::{Bytes, Datetime, Duration};
-use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+use typst::syntax::{FileId, RootedPath, Source, Span, SyntaxKind, SyntaxNode, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 use typst_kit::fonts::FontStore;
 
+use crate::generate::Program;
 use crate::glyphs::ImageInfo;
+use crate::session::SpanLoc;
 
 /// Fonts: the document's own folders first, then the system's, then Typst's
 /// bundled faces. Scanning is the slow part of starting, so a set of fonts
@@ -32,10 +35,10 @@ impl Fonts {
         #[cfg(not(target_arch = "wasm32"))]
         {
             for dir in font_dirs {
-                store.extend(typst_kit::fonts::scan(dir));
+                store.extend(crate::scan::folder(dir));
             }
             if system {
-                store.extend(typst_kit::fonts::system());
+                store.extend(crate::scan::system());
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -52,12 +55,15 @@ impl Fonts {
     /// bundled fallback faces are included (`embedded = false` matches a
     /// WebAssembly build built without `embedded-fonts`).
     pub fn from_data_with_embedded(files: impl IntoIterator<Item = Bytes>, embedded: bool) -> Self {
+        Self::from_faces(files.into_iter().flat_map(Font::iter), embedded)
+    }
+
+    /// Fonts already read, `embedded` as in [`Fonts::from_data_with_embedded`].
+    pub fn from_faces(faces: impl IntoIterator<Item = Font>, embedded: bool) -> Self {
         let mut store = FontStore::new();
-        for data in files {
-            for font in Font::iter(data) {
-                let info = font.info().clone();
-                store.push((font, info));
-            }
+        for font in faces {
+            let info = font.info().clone();
+            store.push((font, info));
         }
         if embedded {
             Self::finish(store)
@@ -97,6 +103,11 @@ impl Fonts {
 
     /// The font a family name and variant select, as Typst would.
     pub fn select(&self, family: &str, weight: u16, italic: bool) -> Option<Font> {
+        self.find(family, weight, italic).map(|(_, font)| font)
+    }
+
+    /// [`Fonts::select`], with the font's number.
+    pub(crate) fn find(&self, family: &str, weight: u16, italic: bool) -> Option<(usize, Font)> {
         use typst::text::{FontStretch, FontStyle, FontVariant, FontWeight};
         let variant = FontVariant::new(
             if italic { FontStyle::Italic } else { FontStyle::Normal },
@@ -104,7 +115,7 @@ impl Fonts {
             FontStretch::NORMAL,
         );
         let id = self.book().select(&family.to_lowercase(), variant)?;
-        self.font(id)
+        Some((id, self.font(id)?))
     }
 
     /// Where a font came from: its file (and index in a collection), or
@@ -203,11 +214,17 @@ impl Virtual {
     /// Inserts `data` under a content-addressed `/@mt/v-<hash>.<ext>` path so
     /// edits never renumber other pages' virtual files.
     pub fn insert_hashed(&self, ext: &str, data: Vec<u8>) -> String {
-        let hash = typst::utils::hash128(&data);
-        let path = format!("/@mt/v-{hash:032x}.{ext}");
-        let mut map = self.0.lock().expect("virtual files");
-        map.entry(path.clone()).or_insert_with(|| Bytes::new(data));
+        let path = virtual_name(ext, &data);
+        self.insert_named(&path, Bytes::new(data));
         path
+    }
+
+    /// Inserts `data` under its `virtual_name`.
+    pub(crate) fn insert_named(&self, path: &str, data: Bytes) {
+        let mut map = self.0.lock().expect("virtual files");
+        if !map.contains_key(path) {
+            map.insert(path.to_string(), data);
+        }
     }
 
     pub fn get(&self, path: &str) -> Option<Bytes> {
@@ -228,6 +245,11 @@ impl Virtual {
         let copy = self.0.lock().expect("virtual files").clone();
         Self(Arc::new(Mutex::new(copy)))
     }
+}
+
+/// The path of a file made here, from what is in it.
+pub(crate) fn virtual_name(ext: &str, data: &[u8]) -> String {
+    format!("/@mt/v-{:032x}.{ext}", typst::utils::hash128(data))
 }
 
 /// Dimension metadata for a raster asset whose bytes have not been loaded yet
@@ -448,6 +470,20 @@ impl Files {
         modified.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos())
     }
 
+    /// A number that changes with anything these methods say of `path`: the
+    /// file's contents, what was declared of it, whether it is there.
+    pub(crate) fn stamp(&self, path: &str) -> u128 {
+        let rel = clean(path);
+        if let Some((_, hash)) = self.given.lock().expect("files").get(rel) {
+            return *hash;
+        }
+        let on_disk = |path: &Path| fs::metadata(path).ok().map(|m| (m.is_file(), m.len(), m.modified().ok()));
+        let mapped = self.mapped.lock().expect("mapped files").get(rel).cloned();
+        let declared = self.meta.lock().expect("file meta").get(rel).map(|m| (m.width, m.height, m.dpi.map(f64::to_bits), m.hash));
+        let in_root = self.root.as_ref().map(|r| on_disk(&r.join(rel)));
+        typst::utils::hash128(&(mapped.map(|p| (on_disk(&p), p)), declared, in_root))
+    }
+
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
     }
@@ -489,27 +525,170 @@ fn prelude_source() -> Source {
         .clone()
 }
 
+/// Typst's standard library, made (and hashed) once for the entire process:
+/// on a one-page document that takes as long as the layout.
+pub(crate) fn library() -> &'static LazyHash<Library> {
+    static LIBRARY: OnceLock<LazyHash<Library>> = OnceLock::new();
+    LIBRARY.get_or_init(|| LazyHash::new(Library::default()))
+}
+
+/// Where the pieces of one source file's syntax are, by the number of their
+/// span. Numbers grow through a file, so they are found by halving.
+struct Spans(Vec<SpanAt>);
+
+struct SpanAt {
+    span: u64,
+    offset: u32,
+    /// The piece's length, doubled, and one more when it is text.
+    len_text: u32,
+}
+
+impl Spans {
+    fn of(source: &Source) -> Self {
+        fn collect(node: &SyntaxNode, offset: usize, out: &mut Vec<SpanAt>) {
+            let span = node.span();
+            if !span.is_detached() {
+                let len_text = (node.len() as u32) << 1 | (node.kind() == SyntaxKind::Text) as u32;
+                out.push(SpanAt { span: span.into_raw().get(), offset: offset as u32, len_text });
+            }
+            let mut pos = offset;
+            for child in node.children() {
+                collect(child, pos, out);
+                pos += child.len();
+            }
+        }
+        let mut out = Vec::new();
+        collect(source.root(), 0, &mut out);
+        debug_assert!(out.is_sorted_by_key(|s| s.span), "span numbers grow through a file");
+        out.shrink_to_fit();
+        Self(out)
+    }
+
+    fn get(&self, file: FileId, span: Span) -> Option<SpanLoc> {
+        let i = self.0.binary_search_by_key(&span.into_raw().get(), |s| s.span).ok()?;
+        let at = &self.0[i];
+        Some(SpanLoc { file, offset: at.offset as usize, len: (at.len_text >> 1) as usize, is_text: at.len_text & 1 == 1 })
+    }
+}
+
+/// A source file of the program. Its spans are looked at when one is first
+/// asked for, and again only after its text changes.
+#[derive(Clone)]
+struct SourceFile {
+    source: Source,
+    spans: OnceLock<Arc<Spans>>,
+}
+
+impl SourceFile {
+    fn new(source: Source) -> Self {
+        Self { source, spans: OnceLock::new() }
+    }
+
+    /// Replaces the text. Typst reparses only the changed range. Says whether
+    /// there is one.
+    fn replace(&mut self, text: &str) -> bool {
+        let Some((was, now)) = difference(self.source.text(), text) else { return false };
+        let parsed = self.source.edit(was, &text[now]);
+        debug_assert_eq!(self.source.text(), text);
+        // Where many edits left no numbers for the spans of new pieces, Typst
+        // can leave them without any.
+        if !numbered(self.source.root(), 0, &parsed) {
+            self.source = Source::new(self.source.id(), text.to_string());
+        }
+        self.spans = OnceLock::new();
+        true
+    }
+}
+
+/// Whether every piece of the syntax in some range has a span.
+fn numbered(node: &SyntaxNode, offset: usize, within: &Range<usize>) -> bool {
+    if node.span().is_detached() {
+        return false;
+    }
+    let mut pos = offset;
+    node.children().all(|child| {
+        let start = pos;
+        pos += child.len();
+        pos < within.start || start > within.end || numbered(child, start, within)
+    })
+}
+
+/// The change between two program's source files.
+pub(crate) enum Followed {
+    /// Every file says what it said.
+    Same,
+    /// One file differs.
+    One(FileId),
+    /// Several do, or they are other files.
+    Many,
+}
+
+/// The smallest ranges of whole characters in which two texts differ.
+///
+/// (Typst's `Source::replace` finds them too, but takes a character more
+/// for the same when only the last bytes of two characters match, as in
+/// "é" and "ĩ", and leaves the old one standing.)
+fn difference(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    const STEP: usize = 64;
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    if a == b {
+        return None;
+    }
+    // Long stretches that are the same are skipped a step at a time.
+    let shared = a.len().min(b.len());
+    let mut start = 0;
+    while start + STEP <= shared && a[start..start + STEP] == b[start..start + STEP] {
+        start += STEP;
+    }
+    while start < shared && a[start] == b[start] {
+        start += 1;
+    }
+    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+        start -= 1;
+    }
+    let left = shared - start;
+    let mut end = 0;
+    while end + STEP <= left && a[a.len() - end - STEP..a.len() - end] == b[b.len() - end - STEP..b.len() - end] {
+        end += STEP;
+    }
+    while end < left && a[a.len() - end - 1] == b[b.len() - end - 1] {
+        end += 1;
+    }
+    while !old.is_char_boundary(a.len() - end) || !new.is_char_boundary(b.len() - end) {
+        end -= 1;
+    }
+    Some((start..a.len() - end, start..b.len() - end))
+}
+
+/// The source files of an [`MtWorld`] at one time, for [`MtWorld::restore`].
+pub(crate) struct SourceSnapshot(HashMap<FileId, SourceFile>);
+
+impl SourceSnapshot {
+    pub fn source(&self, id: FileId) -> Option<&Source> {
+        self.0.get(&id).map(|f| &f.source)
+    }
+}
+
 /// The Typst world for one generated document: its source files (split by item
 /// so `comemo` caches untouched sections/pages independently), fonts, the
 /// document's files and the compiler's own files. No packages, no network,
 /// nothing outside the root.
 pub struct MtWorld {
-    library: LazyHash<Library>,
     fonts: Arc<Fonts>,
     main_id: FileId,
-    sources: HashMap<FileId, Source>,
+    prelude_id: FileId,
+    sources: HashMap<FileId, SourceFile>,
     files: Files,
     virt: Virtual,
+    read: Mutex<FilesRead>,
 }
+
+/// The document's files Typst has read, with what each was at the time.
+pub(crate) type FilesRead = HashMap<String, u128>;
 
 impl MtWorld {
     pub fn new(source: String, files: Files, fonts: Arc<Fonts>, virt: Virtual) -> Self {
-        let main_id = source_file_id("main.typ");
-        let mut sources = HashMap::new();
-        sources.insert(main_id, Source::new(main_id, source));
-        let prelude = prelude_source();
-        sources.insert(prelude.id(), prelude);
-        Self { library: LazyHash::new(Library::default()), fonts, main_id, sources, files, virt }
+        Self::from_sources(source, [], files, fonts, virt)
     }
 
     /// Creates a multi-file world (`main.typ` + `/@src/prelude.typ` + extra `/@src/*.typ` files).
@@ -521,64 +700,126 @@ impl MtWorld {
         virt: Virtual,
     ) -> Self {
         let main_id = source_file_id("main.typ");
-        let mut sources = HashMap::new();
         let prelude = prelude_source();
-        sources.insert(prelude.id(), prelude);
-        sources.insert(main_id, Source::new(main_id, main_text));
+        let prelude_id = prelude.id();
+        let mut sources = HashMap::new();
+        sources.insert(prelude_id, SourceFile::new(prelude));
+        sources.insert(main_id, SourceFile::new(Source::new(main_id, main_text)));
         for (id, text) in extra {
-            sources.insert(id, Source::new(id, text));
+            sources.insert(id, SourceFile::new(Source::new(id, text)));
         }
-        Self { library: LazyHash::new(Library::default()), fonts, main_id, sources, files, virt }
+        Self { fonts, main_id, prelude_id, sources, files, virt, read: Mutex::default() }
     }
 
     /// Replaces `main.typ` only. Typst reparses only the changed range.
     pub fn set_source(&mut self, text: &str) {
-        if let Some(main) = self.sources.get_mut(&self.main_id)
-            && main.text() != text
-        {
-            main.replace(text);
-        }
+        self.replace(self.main_id, text);
+    }
+
+    fn replace(&mut self, id: FileId, text: &str) -> bool {
+        self.sources.get_mut(&id).expect("a file of the program").replace(text)
+    }
+
+    /// This world with another `main.typ` and other files of the compiler's own.
+    ///
+    /// What the two texts share keeps its spans, so Typst knows it again: in a
+    /// world made afresh one more statement would give every other a new span,
+    /// and the whole document a new layout.
+    pub(crate) fn with_main(&self, text: &str, virt: Virtual) -> Self {
+        let mut world = Self {
+            fonts: self.fonts.clone(),
+            main_id: self.main_id,
+            prelude_id: self.prelude_id,
+            sources: self.sources.clone(),
+            files: self.files.clone(),
+            virt,
+            read: Mutex::default(),
+        };
+        world.set_source(text);
+        world
     }
 
     /// Incrementally updates `main.typ` and extra `/@src/*.typ` files, leaving
     /// unchanged files completely untouched so Typst `comemo` reuses their `eval`
     /// and page layouts with zero reparsing.
-    pub fn update_sources(&mut self, main_text: &str, extra: impl IntoIterator<Item = (FileId, String)>) {
-        let prelude_id = prelude_source().id();
-        let mut keep = HashSet::new();
-        keep.insert(self.main_id);
-        keep.insert(prelude_id);
-        if let Some(main) = self.sources.get_mut(&self.main_id)
-            && main.text() != main_text
-        {
-            main.replace(main_text);
-        }
+    pub fn update_sources<S: AsRef<str>>(&mut self, main_text: &str, extra: impl IntoIterator<Item = (FileId, S)>) {
+        let mut keep = HashSet::from([self.main_id, self.prelude_id]);
+        self.set_source(main_text);
         for (id, text) in extra {
+            let text = text.as_ref();
             keep.insert(id);
-            match self.sources.get_mut(&id) {
-                Some(existing) => {
-                    if existing.text() != text {
-                        existing.replace(&text);
-                    }
-                }
-                None => {
-                    self.sources.insert(id, Source::new(id, text));
-                }
-            }
+            self.sources
+                .entry(id)
+                .and_modify(|file| {
+                    file.replace(text);
+                })
+                .or_insert_with(|| SourceFile::new(Source::new(id, text.to_string())));
         }
         self.sources.retain(|id, _| keep.contains(id));
     }
 
+    /// Goes on from the program `last`, whose source files these are, to
+    /// `next`: only the files that differ are looked at.
+    pub(crate) fn follow(&mut self, last: &Program, next: &Program) -> Followed {
+        let Some(sources) = next.new_sources(last) else {
+            self.update_sources(&next.main, next.sources());
+            return Followed::Many;
+        };
+        let sources = std::iter::once((self.main_id, next.main.as_str())).chain(sources);
+        let mut followed = Followed::Same;
+        for (id, text) in sources {
+            if self.replace(id, text) {
+                followed = if matches!(followed, Followed::Same) { Followed::One(id) } else { Followed::Many };
+            }
+        }
+        followed
+    }
+
+    /// The source files as they are, to go back to (they share their contents).
+    pub(crate) fn snapshot(&self) -> SourceSnapshot {
+        SourceSnapshot(self.sources.clone())
+    }
+
+    /// Goes back to the source files of a snapshot: the very ones, so that
+    /// the spans of a layout made from them still name their syntax.
+    pub(crate) fn restore(&mut self, snapshot: SourceSnapshot) {
+        self.sources = snapshot.0;
+    }
+
+    /// Puts other files down as those read (none, when a layout of all of it
+    /// is next), and gives those there were.
+    pub(crate) fn note_read(&self, files: FilesRead) -> FilesRead {
+        std::mem::replace(&mut self.read.lock().expect("files read"), files)
+    }
+
+    /// Whether every file Typst has read since is still what it was then.
+    pub(crate) fn read_same(&self) -> bool {
+        self.read.lock().expect("files read").iter().all(|(path, &stamp)| self.files.stamp(path) == stamp)
+    }
+
+    /// The file of the definitions every other file starts with.
+    pub(crate) fn prelude(&self) -> FileId {
+        self.prelude_id
+    }
+
     pub fn main_source(&self) -> &Source {
-        self.sources.get(&self.main_id).expect("main source")
+        self.source_by_id(self.main_id).expect("main source")
     }
 
     pub fn source_by_id(&self, id: FileId) -> Option<&Source> {
-        self.sources.get(&id)
+        self.sources.get(&id).map(|f| &f.source)
     }
 
     pub fn all_sources(&self) -> impl Iterator<Item = &Source> {
-        self.sources.values()
+        self.sources.values().map(|f| &f.source)
+    }
+
+    /// Where a span of the generated program is. None for the prelude's: it
+    /// belongs to no node.
+    pub(crate) fn locate_span(&self, span: Span) -> Option<SpanLoc> {
+        let id = span.id().filter(|id| *id != self.prelude_id)?;
+        let file = self.sources.get(&id)?;
+        file.spans.get_or_init(|| Arc::new(Spans::of(&file.source))).get(id, span)
     }
 
     pub fn files(&self) -> &Files {
@@ -592,7 +833,7 @@ impl MtWorld {
 
 impl World for MtWorld {
     fn library(&self) -> &LazyHash<Library> {
-        &self.library
+        library()
     }
 
     fn book(&self) -> &LazyHash<FontBook> {
@@ -604,7 +845,7 @@ impl World for MtWorld {
     }
 
     fn source(&self, id: FileId) -> FileResult<Source> {
-        self.sources.get(&id).cloned().ok_or(FileError::AccessDenied)
+        self.source_by_id(id).cloned().ok_or(FileError::AccessDenied)
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
@@ -615,6 +856,9 @@ impl World for MtWorld {
         if vpath.starts_with("/@mt/") {
             return self.virt.get(vpath).ok_or_else(|| FileError::NotFound(PathBuf::from(vpath)));
         }
+        // Noted before it is read, so that a change just after is seen as one.
+        let stamp = self.files.stamp(vpath);
+        self.read.lock().expect("files read").insert(vpath.to_string(), stamp);
         self.files.read(vpath).ok_or_else(|| FileError::NotFound(PathBuf::from(vpath)))
     }
 
@@ -624,5 +868,52 @@ impl World for MtWorld {
 
     fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whole(source: &Source) -> bool {
+        numbered(source.root(), 0, &(0..source.text().len()))
+    }
+
+    /// Pieces put in between others in ever smaller gaps leave no numbers
+    /// for new ones, and an edit there that keeps their count and length
+    /// makes Typst keep pieces without spans.
+    #[test]
+    fn every_piece_keeps_a_span() {
+        let id = source_file_id("/@src/nested.typ");
+        let mut bare = Source::new(id, "#f[ab]".to_string());
+        let mut file = SourceFile::new(bare.clone());
+        let mut lost = false;
+        for depth in 0..40 {
+            let text = file.source.text().replace(if depth % 2 == 0 { "ab" } else { "cd" }, "#f[ab]#g[x]");
+            for text in [text.replace("ab", "ef"), text.replace("ab", "cd"), text.replace("ab", if depth % 2 == 0 { "cd" } else { "ab" })] {
+                file.replace(&text);
+                assert_eq!(file.source.text(), text);
+                assert!(whole(&file.source), "{text}");
+                if let Some((was, now)) = difference(bare.text(), &text) {
+                    bare.edit(was, &text[now]);
+                    lost |= !whole(&bare);
+                }
+            }
+        }
+        assert!(lost, "Typst alone keeps them all: nothing was tried here");
+    }
+
+    #[test]
+    fn differences_are_of_whole_characters() {
+        for (old, new) in [("aéb", "aĩb"), ("é", "ĩ"), ("", "x"), ("abab", "ab"), ("日本", "日木"), ("same", "same")] {
+            match difference(old, new) {
+                None => assert_eq!(old, new),
+                Some((was, now)) => {
+                    let mut text = old.to_string();
+                    text.replace_range(was, &new[now]);
+                    assert_eq!(text, new);
+                }
+            }
+        }
     }
 }

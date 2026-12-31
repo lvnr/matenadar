@@ -1,7 +1,6 @@
 //! A section's blocks and runs as XHTML.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use matenadar_model::block::{Block, Cell, Inline, ListItem, Run, Track, content_of, plain_text};
 use matenadar_model::element::Element;
@@ -9,10 +8,12 @@ use matenadar_model::style::{Border, Fill, Insets, Stroke, Style};
 use matenadar_model::units::{Length, num};
 use matenadar_model::walk::{Node, walk};
 use matenadar_model::{Document, Item};
-use matenadar_typst::{Fonts, Paths, Session};
+use matenadar_typst::Session;
+use typst::foundations::Bytes;
 
+use crate::Assets;
 use crate::css::{Css, class};
-use crate::{Assets, jpeg};
+use crate::pictures::{Job, Pictures};
 
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -62,13 +63,10 @@ pub fn drop_cap_rules(doc: &Document, css: &Css) -> String {
     out
 }
 
-pub struct Writer<'a> {
+pub(crate) struct Writer<'a> {
     doc: &'a Document,
     css: &'a Css<'a>,
     session: &'a Session,
-    paths: &'a Paths,
-    fonts: Arc<Fonts>,
-    dpi: f32,
     /// A node's id to the file it is in.
     files: HashMap<String, String>,
     /// A node's id to its title (headings, sections), for references.
@@ -84,10 +82,18 @@ pub struct Writer<'a> {
     section: Option<&'a matenadar_model::Section>,
     /// The width of the section's text column, in points.
     measure: f64,
+    /// How many drawings there have been.
+    drawings: usize,
+}
+
+/// Where a section's files go and its pictures come from.
+pub(crate) struct Files<'a, 'b> {
+    pub assets: &'b mut Assets,
+    pub pictures: &'b mut Pictures<'a>,
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(doc: &'a Document, css: &'a Css<'a>, session: &'a Session, paths: &'a Paths, fonts: Arc<Fonts>, dpi: f32) -> Self {
+    pub fn new(doc: &'a Document, css: &'a Css<'a>, session: &'a Session) -> Self {
         let mut files = HashMap::new();
         let mut titles = HashMap::new();
         let file_of = |path: &str| -> Option<String> {
@@ -132,9 +138,6 @@ impl<'a> Writer<'a> {
             doc,
             css,
             session,
-            paths,
-            fonts,
-            dpi,
             fig_numbers,
             fig_ids,
             files,
@@ -146,11 +149,12 @@ impl<'a> Writer<'a> {
             heading_no: 0,
             section: None,
             measure: 288.0,
+            drawings: 0,
         }
     }
 
     /// A section as the body of one XHTML file, and the headings in it.
-    pub fn section(&mut self, s: &'a matenadar_model::Section, _file: &str, assets: &mut Assets) -> (String, Vec<(u8, String, String)>) {
+    pub fn section(&mut self, s: &'a matenadar_model::Section, files: &mut Files) -> (String, Vec<(u8, String, String)>) {
         self.out.clear();
         self.notes.clear();
         self.headings.clear();
@@ -166,7 +170,7 @@ impl<'a> Writer<'a> {
             .or(master.style.clone())
             .or_else(|| self.doc.design.styles.contains_key("body").then(|| "body".to_string()));
         self.out.push_str(&format!("<section id=\"{}\" epub:type=\"chapter\">\n", esc(&s.id)));
-        self.blocks(&s.flow, style.as_deref(), assets);
+        self.blocks(&s.flow, style.as_deref(), files);
         self.out.push_str("</section>\n");
         if !self.notes.is_empty() {
             self.out.push_str("<section class=\"notes\" epub:type=\"footnotes\">\n");
@@ -178,10 +182,10 @@ impl<'a> Writer<'a> {
         (std::mem::take(&mut self.out), std::mem::take(&mut self.headings))
     }
 
-    fn blocks(&mut self, blocks: &[Block], style: Option<&str>, assets: &mut Assets) {
+    fn blocks(&mut self, blocks: &[Block], style: Option<&str>, files: &mut Files) {
         let mut prev_para = false;
         for b in blocks {
-            self.block(b, style, !prev_para, assets);
+            self.block(b, style, !prev_para, files);
             prev_para = match b {
                 Block::P(_) => true,
                 Block::Margin(_) | Block::Space(_) => prev_para,
@@ -194,7 +198,7 @@ impl<'a> Writer<'a> {
         id.map(|i| format!(" id=\"{}\"", esc(i))).unwrap_or_default()
     }
 
-    fn block(&mut self, b: &Block, style: Option<&str>, first: bool, assets: &mut Assets) {
+    fn block(&mut self, b: &Block, style: Option<&str>, first: bool, files: &mut Files) {
         match b {
             Block::P(p) => {
                 let name = p.style.as_deref().or(style);
@@ -206,7 +210,7 @@ impl<'a> Writer<'a> {
                 let attrs = self.attrs(&classes, p.set.as_ref().map(|s| self.css.para(s)).unwrap_or_default());
                 self.out.push_str(&format!("<p{}{attrs}>", Self::id_attr(p.id.as_deref())));
                 let content = content_of(&p.text, &p.content);
-                self.inlines(&content, assets);
+                self.inlines(&content, files);
                 self.out.push_str("</p>\n");
             }
             Block::H(h) => {
@@ -225,7 +229,7 @@ impl<'a> Writer<'a> {
                 let classes: Vec<String> = name.iter().map(|n| class("s", n)).collect();
                 let attrs = self.attrs(&classes, h.set.as_ref().map(|s| self.css.para(s)).unwrap_or_default());
                 self.out.push_str(&format!("<h{level} id=\"{}\"{attrs}>", esc(&anchor)));
-                self.inlines(&content, assets);
+                self.inlines(&content, files);
                 self.out.push_str(&format!("</h{level}>\n"));
             }
             Block::Break(x) => {
@@ -236,7 +240,7 @@ impl<'a> Writer<'a> {
                 self.out.push_str(&format!("<p{}{}>{}</p>\n", Self::id_attr(x.id.as_deref()), self.attrs(&classes, vec![]), esc(&text)));
             }
             Block::Figure(f) => {
-                let src = self.picture(&f.src, f.filter.as_ref(), assets);
+                let src = self.picture(&f.src, f.filter.as_ref(), files);
                 let caption = content_of(&f.caption, &f.caption_content);
                 let alt = f.alt.clone().unwrap_or_else(|| plain_text(&caption));
                 let numbered = self.fig_numbers.get(&matenadar_model::figures::key(f)).cloned();
@@ -260,7 +264,7 @@ impl<'a> Writer<'a> {
                             self.text(figs.separator.as_deref().unwrap_or(". "));
                         }
                     }
-                    self.inlines(&caption, assets);
+                    self.inlines(&caption, files);
                     self.out.push_str("</figcaption>");
                 }
                 self.out.push_str("</figure>\n");
@@ -290,10 +294,10 @@ impl<'a> Writer<'a> {
                 }
                 self.out.push_str(&format!("<div{}{}>\n", Self::id_attr(x.id.as_deref()), self.attrs(&["box".to_string()], d)));
                 let inner = x.style.clone().or(style.map(str::to_string));
-                self.blocks(&x.blocks, inner.as_deref(), assets);
+                self.blocks(&x.blocks, inner.as_deref(), files);
                 self.out.push_str("</div>\n");
             }
-            Block::Table(t) => self.table(t, style, assets),
+            Block::Table(t) => self.table(t, style, files),
             Block::List(l) => {
                 let tag = if l.ordered == Some(true) { "ol" } else { "ul" };
                 let mut d = Vec::new();
@@ -317,8 +321,8 @@ impl<'a> Writer<'a> {
                 for item in &l.items {
                     self.out.push_str("<li>");
                     match item {
-                        ListItem::Text(t) => self.inlines(&[Inline::Plain(t.clone())], assets),
-                        ListItem::Blocks(bs) => self.blocks(bs, name, assets),
+                        ListItem::Text(t) => self.inlines(&[Inline::Plain(t.clone())], files),
+                        ListItem::Blocks(bs) => self.blocks(bs, name, files),
                     }
                     self.out.push_str("</li>\n");
                 }
@@ -344,19 +348,19 @@ impl<'a> Writer<'a> {
                     elements.push(serde_json::json!({"type": "rect", "x": 0, "y": 0, "w": w, "h": h.unwrap_or(0.0), "fill": c.fill, "stroke": c.stroke, "radius": c.radius}));
                 }
                 let elements: Vec<serde_json::Value> = elements.into_iter().chain(c.elements.iter().map(|e| serde_json::to_value(e).unwrap_or_default())).collect();
-                self.drawing(c.id.as_deref(), &elements, &c.elements, w, h, assets);
+                self.drawing(c.id.as_deref(), elements, &c.elements, w, h, files);
             }
             Block::Use(u) => {
                 let comp = self.doc.design.components.get(&u.component).cloned();
                 if let Some(Ok(x)) = comp.map(|c| c.expand(&u.component, &u.props)) {
                     if !x.blocks.is_empty() {
                         self.out.push_str(&format!("<div{}>\n", Self::id_attr(u.id.as_deref())));
-                        self.blocks(&x.blocks, style, assets);
+                        self.blocks(&x.blocks, style, files);
                         self.out.push_str("</div>\n");
                     } else {
                         let w = x.w.and_then(|w| w.pt()).unwrap_or(self.measure);
                         let elements: Vec<serde_json::Value> = x.elements.iter().map(|e| serde_json::to_value(e).unwrap_or_default()).collect();
-                        self.drawing(u.id.as_deref(), &elements, &x.elements, w, x.h.and_then(|h| h.pt()), assets);
+                        self.drawing(u.id.as_deref(), elements, &x.elements, w, x.h.and_then(|h| h.pt()), files);
                     }
                 }
             }
@@ -369,17 +373,17 @@ impl<'a> Writer<'a> {
                     self.out.push_str(&format!("<div style=\"height: {}em\"></div>\n", num(pt / self.css.base)));
                 }
             }
-            Block::Columns(c) => self.blocks(&c.blocks, style, assets),
+            Block::Columns(c) => self.blocks(&c.blocks, style, files),
             Block::ColumnBreak(_) => {}
             Block::Margin(m) => {
                 self.out.push_str(&format!("<aside class=\"margin-note\"{}>", Self::id_attr(m.id.as_deref())));
                 let name = m.style.clone().or_else(|| self.doc.design.styles.contains_key("note").then(|| "note".to_string()));
                 if !m.blocks.is_empty() {
-                    self.blocks(&m.blocks, name.as_deref(), assets);
+                    self.blocks(&m.blocks, name.as_deref(), files);
                 } else {
                     let classes: Vec<String> = name.iter().map(|n| class("s", n)).collect();
                     self.out.push_str(&format!("<p{}>", self.attrs(&classes, vec![])));
-                    self.inlines(&content_of(&m.text, &m.content), assets);
+                    self.inlines(&content_of(&m.text, &m.content), files);
                     self.out.push_str("</p>");
                 }
                 self.out.push_str("</aside>\n");
@@ -410,7 +414,7 @@ impl<'a> Writer<'a> {
             }
             Block::Keep(k) => {
                 self.out.push_str(&format!("<div style=\"page-break-inside: avoid; break-inside: avoid\"{}>\n", Self::id_attr(k.id.as_deref())));
-                self.blocks(&k.blocks, style, assets);
+                self.blocks(&k.blocks, style, files);
                 self.out.push_str("</div>\n");
             }
             Block::Row(r) => {
@@ -418,7 +422,7 @@ impl<'a> Writer<'a> {
                 for cell in &r.cells {
                     let st = cell.style.as_deref().or(r.style.as_deref()).or(style);
                     self.out.push_str(&format!("<div class=\"mt-cell\"{}>\n", Self::id_attr(cell.id.as_deref())));
-                    self.blocks(&cell.blocks, st, assets);
+                    self.blocks(&cell.blocks, st, files);
                     self.out.push_str("</div>\n");
                 }
                 self.out.push_str("</div>\n");
@@ -428,7 +432,7 @@ impl<'a> Writer<'a> {
                 for cell in &g.cells {
                     let st = cell.style.as_deref().or(g.style.as_deref()).or(style);
                     self.out.push_str(&format!("<div class=\"mt-cell\"{}>\n", Self::id_attr(cell.id.as_deref())));
-                    self.blocks(&cell.blocks, st, assets);
+                    self.blocks(&cell.blocks, st, files);
                     self.out.push_str("</div>\n");
                 }
                 self.out.push_str("</div>\n");
@@ -440,7 +444,7 @@ impl<'a> Writer<'a> {
                 let w = bc.w.and_then(|l| l.pt()).unwrap_or(180.0);
                 let h = bc.h.and_then(|l| l.pt()).unwrap_or(56.0);
                 let el = serde_json::json!({"type": "barcode", "x": 0, "y": 0, "w": w, "h": h, "data": bc.spec.data, "format": bc.spec.format, "color": bc.spec.color, "background": bc.spec.background, "quiet": bc.spec.quiet, "show_text": bc.spec.show_text, "text_style": bc.spec.text_style});
-                self.drawing(bc.id.as_deref(), &[el], &[], w, Some(h), assets);
+                self.drawing(bc.id.as_deref(), vec![el], &[], w, Some(h), files);
             }
             Block::Chart(ch) => {
                 let w = ch.w.and_then(|l| l.pt()).unwrap_or(self.measure);
@@ -453,7 +457,7 @@ impl<'a> Writer<'a> {
                     obj.insert("w".into(), serde_json::json!(w));
                     obj.insert("h".into(), serde_json::json!(h));
                 }
-                self.drawing(ch.id.as_deref(), &[el], &[], w, Some(h), assets);
+                self.drawing(ch.id.as_deref(), vec![el], &[], w, Some(h), files);
             }
         }
     }
@@ -506,7 +510,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn table(&mut self, t: &matenadar_model::block::Table, style: Option<&str>, assets: &mut Assets) {
+    fn table(&mut self, t: &matenadar_model::block::Table, style: Option<&str>, files: &mut Files) {
         let name = t.style.as_deref().or(style).map(str::to_string);
         let hname = t.header_style.clone().or(name.clone());
         let r = t.rules.clone().unwrap_or_default();
@@ -560,7 +564,7 @@ impl<'a> Writer<'a> {
                         self.out.push_str(&format!("<{tag}{}>", self.attrs(&[], d)));
                         let classes: Vec<String> = st.iter().map(|n| class("s", n)).collect();
                         self.out.push_str(&format!("<p{}>", self.attrs(&classes, vec![])));
-                        self.inlines(&[Inline::Plain(text.clone())], assets);
+                        self.inlines(&[Inline::Plain(text.clone())], files);
                         self.out.push_str("</p>");
                         col += 1;
                     }
@@ -580,12 +584,12 @@ impl<'a> Writer<'a> {
                         self.out.push_str(&format!("<{tag}{}{}{}>", span(c.colspan, "colspan"), span(c.rowspan, "rowspan"), self.attrs(&[], d)));
                         let cname = c.style.clone().or(st.clone());
                         if !c.blocks.is_empty() {
-                            self.blocks(&c.blocks, cname.as_deref(), assets);
+                            self.blocks(&c.blocks, cname.as_deref(), files);
                         } else {
                             let classes: Vec<String> = cname.iter().map(|n| class("s", n)).collect();
                             let set = c.set.as_ref().map(|s| self.css.para(s)).unwrap_or_default();
                             self.out.push_str(&format!("<p{}>", self.attrs(&classes, set)));
-                            self.inlines(&content_of(&c.text, &c.content), assets);
+                            self.inlines(&content_of(&c.text, &c.content), files);
                             self.out.push_str("</p>");
                         }
                         col += c.colspan.unwrap_or(1).max(1) as usize;
@@ -603,7 +607,7 @@ impl<'a> Writer<'a> {
         self.out.push_str("</table>\n");
     }
 
-    pub fn inlines(&mut self, content: &[Inline], assets: &mut Assets) {
+    pub fn inlines(&mut self, content: &[Inline], files: &mut Files) {
         for x in content {
             match x {
                 Inline::Plain(s) => self.text(s),
@@ -624,7 +628,7 @@ impl<'a> Writer<'a> {
                     let k = self.note_no;
                     self.out.push_str(&format!("<a epub:type=\"noteref\" href=\"#fn-{k}\" id=\"fnref-{k}\"><sup>{k}</sup></a>"));
                     let saved = std::mem::take(&mut self.out);
-                    self.inlines(&n.note, assets);
+                    self.inlines(&n.note, files);
                     let note = std::mem::replace(&mut self.out, saved);
                     self.notes.push(format!("<aside epub:type=\"footnote\" id=\"fn-{k}\"><p><a href=\"#fnref-{k}\">{k}</a> {note}</p></aside>\n"));
                 }
@@ -656,9 +660,9 @@ impl<'a> Writer<'a> {
                 Inline::Break(_) => self.out.push_str("<br/>"),
                 Inline::Image(img) => {
                     let href = if img.image.is_empty() {
-                        img.markup.as_ref().map(|m| assets.add(&format!("markup:{m}"), "images/inline", "svg", m.clone().into_bytes()))
+                        img.markup.as_ref().map(|m| files.assets.add(&format!("markup:{m}"), "images/inline", "svg", Bytes::from_string(m.clone())))
                     } else {
-                        self.picture(&img.image, None, assets)
+                        self.picture(&img.image, None, files)
                     };
                     if let Some(href) = href {
                         let h = img.h.map(|h| format!("height: {}em; ", num(h.resolve(self.css.base, 0.0) / self.css.base))).unwrap_or_default();
@@ -734,37 +738,38 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// A picture from the document's files, added to the book.
     /// A picture of the book, as a file of the EPUB. Its own filter is part
     /// of its design and applies; the book's black-ink filter does not,
     /// since a screen shows colour.
-    fn picture(&self, src: &str, filter: Option<&matenadar_model::element::Filter>, assets: &mut Assets) -> Option<String> {
+    fn picture(&self, src: &str, filter: Option<&matenadar_model::element::Filter>, files: &mut Files) -> Option<String> {
         let rel = src.trim_start_matches('/');
         if rel.contains("..") {
             return None;
         }
         let ext = rel.rsplit_once('.')?.1.to_ascii_lowercase();
-        let data = self.session.files().read(rel)?.to_vec();
+        let data = self.session.files().read(rel)?;
         if let Some(f) = filter.filter(|f| !f.is_identity() && ext != "svg")
-            && let Some((data, ext)) = matenadar_typst::tone::apply(&data, f)
+            && let Ok(Some((data, ext))) = files.pictures.get(Job::Toned { file: rel.to_string(), filter: f.clone() })
         {
             let key = format!("file:{rel}|{}", serde_json::to_string(f).unwrap_or_default());
-            return Some(assets.add(&key, "images/img", ext, data));
+            return Some(files.assets.add(&key, "images/img", ext, data));
         }
+        let key = format!("file:{rel}");
         match ext.as_str() {
-            "jpg" | "jpeg" | "png" | "gif" | "svg" | "webp" => Some(assets.add(&format!("file:{rel}"), "images/img", &ext, data)),
+            "jpg" | "jpeg" | "png" | "gif" | "svg" | "webp" => Some(files.assets.add(&key, "images/img", &ext, data)),
+            _ if files.assets.seen.contains_key(&key) => files.assets.seen.get(&key).cloned(),
             // Other formats as PNG.
             _ => {
                 let img = image::load_from_memory(&data).ok()?;
                 let mut out = Vec::new();
                 img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
-                Some(assets.add(&format!("file:{rel}"), "images/img", "png", out))
+                Some(files.assets.add(&key, "images/img", "png", Bytes::new(out)))
             }
         }
     }
 
     /// Placed elements drawn as one picture: laid out alone, on a page their size.
-    fn drawing(&mut self, id: Option<&str>, elements: &[serde_json::Value], originals: &[Element], w: f64, h: Option<f64>, assets: &mut Assets) {
+    fn drawing(&mut self, id: Option<&str>, elements: Vec<serde_json::Value>, originals: &[Element], w: f64, h: Option<f64>, files: &mut Files) {
         let h = h.unwrap_or_else(|| {
             originals
                 .iter()
@@ -782,22 +787,9 @@ impl<'a> Writer<'a> {
             })
             .filter(|t| !t.trim().is_empty())
             .collect();
-        let mut design = serde_json::to_value(&self.doc.design).unwrap_or_default();
-        design["masters"]["mt-drawing"] = serde_json::json!({"width": w, "height": h, "margins": {"top": 0, "bottom": 0, "inside": 0, "outside": 0}});
-        let mini = serde_json::json!({
-            "matenadar": "1",
-            "meta": {"title": "drawing"},
-            "fonts": self.doc.fonts,
-            "design": design,
-            "content": [{"type": "page", "id": "mt-drawing", "master": "mt-drawing", "elements": elements}]
-        });
-        let Ok(doc) = Document::from_json(&mini.to_string()) else { return };
-        let Ok(s) = Session::with_files(doc, self.paths.clone(), self.fonts.clone(), self.session.files().clone()) else { return };
-        let Some(png) = s.png(1, self.dpi, false) else { return };
-        // Line art stays PNG; anything large becomes JPEG.
-        let (data, ext) = if png.len() > 400_000 { (jpeg(&png).map(|j| j.0).unwrap_or(png), "jpg") } else { (png, "png") };
-        let key = format!("drawing:{}:{}", id.unwrap_or(""), self.out.len());
-        let href = assets.add(&key, "images/drawing", ext, data);
+        let Ok(Some((data, ext))) = files.pictures.get(Job::Drawing { w, h, elements }) else { return };
+        self.drawings += 1;
+        let href = files.assets.add(&format!("drawing:{}", self.drawings), "images/drawing", ext, data);
         let width = num((w / self.measure * 100.0).min(100.0));
         self.out.push_str(&format!(
             "<div class=\"drawing\"{}><img src=\"{href}\" alt=\"{}\" style=\"width: {width}%\"/></div>\n",

@@ -1,84 +1,80 @@
 //! A small ZIP writer: what an EPUB needs and no more. The first entry may
 //! be stored (the EPUB `mimetype`), the rest are deflated.
 
+use std::borrow::Cow;
 use std::io::Write;
 
-pub struct Zip {
-    out: Vec<u8>,
-    central: Vec<u8>,
-    count: u16,
+/// A file on its way into an archive.
+pub struct Entry<'a> {
+    name: Cow<'a, str>,
+    data: Cow<'a, [u8]>,
+    /// What deflate makes of it, where that is smaller.
+    packed: Option<Vec<u8>>,
+    crc: u32,
 }
 
-impl Zip {
-    pub fn new() -> Self {
-        Zip { out: Vec::new(), central: Vec::new(), count: 0 }
+impl<'a> Entry<'a> {
+    /// A file stored as it is.
+    pub fn stored(name: impl Into<Cow<'a, str>>, data: impl Into<Cow<'a, [u8]>>) -> Self {
+        let data = data.into();
+        Entry { name: name.into(), crc: crc32fast::hash(&data), data, packed: None }
     }
 
-    /// Adds a file stored as it is (zero-copy).
-    pub fn stored(&mut self, name: &str, data: &[u8]) {
-        self.entry(name, data, data, 0);
-    }
-
-    /// Adds a file compressed with deflate.
-    pub fn deflated(&mut self, name: &str, data: &[u8]) {
+    /// A file compressed with deflate.
+    pub fn deflated(name: impl Into<Cow<'a, str>>, data: impl Into<Cow<'a, [u8]>>) -> Self {
+        let mut entry = Entry::stored(name, data);
         let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        let packed = match enc.write_all(data).and_then(|_| enc.finish()) {
-            Ok(p) if p.len() < data.len() => p,
-            _ => return self.stored(name, data),
-        };
-        self.entry(name, data, &packed, 8);
+        entry.packed = enc.write_all(&entry.data).and_then(|_| enc.finish()).ok().filter(|p| p.len() < entry.data.len());
+        entry
     }
 
-    fn entry(&mut self, name: &str, data: &[u8], packed: &[u8], method: u16) {
-        let crc = crc32fast::hash(data);
-        let offset = self.out.len() as u32;
+    /// What the local and the central header both say.
+    fn header(&self, bytes: &[u8], out: &mut Vec<u8>) {
         // A fixed timestamp (1 Jan 2020), so builds are reproducible.
         let (time, date) = (0u16, ((2020 - 1980) << 9 | 1 << 5 | 1) as u16);
-        let mut local = Vec::with_capacity(30 + name.len());
-        local.extend(0x04034b50u32.to_le_bytes());
-        local.extend(20u16.to_le_bytes()); // version needed
-        local.extend(0u16.to_le_bytes()); // flags
-        local.extend(method.to_le_bytes());
-        local.extend(time.to_le_bytes());
-        local.extend(date.to_le_bytes());
-        local.extend(crc.to_le_bytes());
-        local.extend((packed.len() as u32).to_le_bytes());
-        local.extend((data.len() as u32).to_le_bytes());
-        local.extend((name.len() as u16).to_le_bytes());
-        local.extend(0u16.to_le_bytes()); // no extra field
-        local.extend(name.as_bytes());
-        self.out.extend(&local);
-        self.out.extend(packed);
-
-        self.central.extend(0x02014b50u32.to_le_bytes());
-        self.central.extend(20u16.to_le_bytes()); // made by
-        self.central.extend(20u16.to_le_bytes()); // needed
-        self.central.extend(0u16.to_le_bytes());
-        self.central.extend(method.to_le_bytes());
-        self.central.extend(time.to_le_bytes());
-        self.central.extend(date.to_le_bytes());
-        self.central.extend(crc.to_le_bytes());
-        self.central.extend((packed.len() as u32).to_le_bytes());
-        self.central.extend((data.len() as u32).to_le_bytes());
-        self.central.extend((name.len() as u16).to_le_bytes());
-        self.central.extend([0u8; 8]); // extra and comment lengths, disk, internal attributes
-        self.central.extend(0u32.to_le_bytes()); // external attributes
-        self.central.extend(offset.to_le_bytes());
-        self.central.extend(name.as_bytes());
-        self.count += 1;
+        let method: u16 = if self.packed.is_some() { 8 } else { 0 };
+        out.extend(20u16.to_le_bytes()); // version needed
+        out.extend(0u16.to_le_bytes()); // flags
+        out.extend(method.to_le_bytes());
+        out.extend(time.to_le_bytes());
+        out.extend(date.to_le_bytes());
+        out.extend(self.crc.to_le_bytes());
+        out.extend((bytes.len() as u32).to_le_bytes());
+        out.extend((self.data.len() as u32).to_le_bytes());
+        out.extend((self.name.len() as u16).to_le_bytes());
     }
+}
 
-    pub fn finish(mut self) -> Vec<u8> {
-        let start = self.out.len() as u32;
-        let size = self.central.len() as u32;
-        self.out.extend(&self.central);
-        self.out.extend(0x06054b50u32.to_le_bytes());
-        self.out.extend([0u8; 4]); // disk numbers
-        self.out.extend(self.count.to_le_bytes());
-        self.out.extend(self.count.to_le_bytes());
-        self.out.extend(size.to_le_bytes());
-        self.out.extend(start.to_le_bytes());
-        self.out.extend(0u16.to_le_bytes()); // no comment
-        self.out
+/// The archive of `entries`, in their order.
+pub fn archive(entries: &[Entry]) -> Vec<u8> {
+    let bytes = |e: &'_ Entry| e.packed.as_ref().map_or(e.data.len(), Vec::len);
+    let mut out = Vec::with_capacity(22 + entries.iter().map(|e| bytes(e) + 2 * e.name.len() + 76).sum::<usize>());
+    let mut central = Vec::new();
+    for e in entries {
+        let offset = out.len() as u32;
+        let bytes: &[u8] = e.packed.as_deref().unwrap_or(&e.data);
+        out.extend(0x04034b50u32.to_le_bytes());
+        e.header(bytes, &mut out);
+        out.extend(0u16.to_le_bytes()); // no extra field
+        out.extend(e.name.as_bytes());
+        out.extend(bytes);
+
+        central.extend(0x02014b50u32.to_le_bytes());
+        central.extend(20u16.to_le_bytes()); // made by
+        e.header(bytes, &mut central);
+        central.extend([0u8; 8]); // extra and comment lengths, disk, internal attributes
+        central.extend(0u32.to_le_bytes()); // external attributes
+        central.extend(offset.to_le_bytes());
+        central.extend(e.name.as_bytes());
     }
+    let start = out.len() as u32;
+    out.extend(&central);
+    out.extend(0x06054b50u32.to_le_bytes());
+    out.extend([0u8; 4]); // disk numbers
+    out.extend((entries.len() as u16).to_le_bytes());
+    out.extend((entries.len() as u16).to_le_bytes());
+    out.extend((central.len() as u32).to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend(0u16.to_le_bytes()); // no comment
+    out
 }

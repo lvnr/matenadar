@@ -4,14 +4,14 @@
 //! in the generated program, and the glyph's offset in it) and the source
 //! map, which turns that into a byte offset of the node's plain text.
 
-use std::collections::HashMap;
+use std::ops::RangeInclusive;
 
 use serde::Serialize;
 use typst::layout::{Abs, Frame, FrameItem, Point, Transform};
-use typst::syntax::Span;
+use typst::syntax::{FileId, Span};
 
 use crate::editor::PageRect;
-use crate::generate::Generated;
+use crate::generate::SourceMap;
 use crate::inspect::Rect;
 use crate::session::{Session, SpanLoc};
 
@@ -39,18 +39,43 @@ struct GlyphBox {
     end: usize,
 }
 
+/// Finds the glyphs that draw one node's words.
 struct Tracer<'a> {
-    spans: &'a HashMap<Span, SpanLoc>,
-    generated: &'a Generated,
+    s: &'a Session,
     id: &'a str,
+    /// The source files that hold words of the node, and where in them.
+    words: Vec<(FileId, &'a SourceMap, RangeInclusive<usize>)>,
+    /// The span last looked up, and where it is if it is in one of those
+    /// files: the glyphs of a run mostly share one.
+    last: Option<(Span, Option<(SpanLoc, usize)>)>,
 }
 
-impl Tracer<'_> {
+impl<'a> Tracer<'a> {
+    fn new(s: &'a Session, id: &'a str) -> Self {
+        let words = s.program().maps().filter_map(|(file, map)| Some((file, map, map.words_of(id)?))).collect();
+        Self { s, id, words, last: None }
+    }
+
+    /// Where a span is, and which of `words` it is among.
+    fn find(&mut self, span: Span) -> Option<(SpanLoc, usize)> {
+        if let Some((last, found)) = self.last
+            && last == span
+        {
+            return found;
+        }
+        let found = self.s.world().locate_span(span).and_then(|loc| Some((loc, self.words.iter().position(|w| w.0 == loc.file)?)));
+        self.last = Some((span, found));
+        found
+    }
+
     /// The bytes of the node's plain text a glyph draws, if it is the node's.
-    fn range(&self, span: Span, offset: u16, len: usize) -> Option<(usize, usize)> {
-        let loc = self.spans.get(&span)?;
-        let map = self.generated.map_for(loc.file)?;
+    fn range(&mut self, span: Span, offset: u16, len: usize) -> Option<(usize, usize)> {
+        let (loc, among) = self.find(span)?;
+        let (_, map, reach) = &self.words[among];
         let (src, src_len) = if loc.is_text { (loc.offset + offset as usize, len) } else { (loc.offset, loc.len) };
+        if !reach.contains(&src) {
+            return None;
+        }
         let (node, start) = map.locate(src)?;
         if node != self.id {
             return None;
@@ -100,9 +125,12 @@ impl Tracer<'_> {
 
 /// The node's glyphs on the pages it reaches (or on one page), in reading order.
 fn glyphs(s: &Session, id: &str, only: Option<usize>) -> Vec<GlyphBox> {
-    let mut tracer = Tracer { spans: s.span_index(), generated: s.generated(), id };
-    let pages = s.layout().pages();
+    let mut tracer = Tracer::new(s, id);
+    let pages = s.laid_out();
     let mut out = Vec::new();
+    if tracer.words.is_empty() {
+        return out;
+    }
     match only {
         Some(page) => {
             if let Some(p) = page.checked_sub(1).and_then(|i| pages.get(i)) {

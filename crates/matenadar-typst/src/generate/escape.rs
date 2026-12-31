@@ -11,18 +11,37 @@
 pub fn escape(text: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len() + text.len() / 16);
     let mut escapes = Vec::new();
-    for c in text.chars() {
-        if matches!(
-            c,
-            '\\' | '#' | '*' | '_' | '`' | '$' | '<' | '>' | '@' | '[' | ']' | '~' | '-' | '.' | '\'' | '"' | '/' | '='
-                | '+' | ';' | '('
-        ) {
-            escapes.push(out.len());
-            out.push('\\');
-        }
-        out.push(c);
-    }
+    escape_into(&mut out, text, |at| escapes.push(at));
     (out, escapes)
+}
+
+/// The characters [`escape`] puts a backslash before.
+const MARKUP: [bool; 256] = {
+    let list = br##"\\#*_`$<>@[]~-.'"/=+;("##;
+    let mut is = [false; 256];
+    let mut i = 0;
+    while i < list.len() {
+        is[list[i] as usize] = true;
+        i += 1;
+    }
+    is
+};
+
+/// Writes `text` to `out` as [`escape`] does, and calls `added` with where
+/// in `out` each backslash goes.
+pub fn escape_into(out: &mut String, text: &str, mut added: impl FnMut(usize)) {
+    // The characters are all ASCII, so no byte of a longer character is one,
+    // and the text between them is copied as it stands.
+    let mut from = 0;
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        if MARKUP[b as usize] {
+            out.push_str(&text[from..i]);
+            added(out.len());
+            out.push('\\');
+            from = i;
+        }
+    }
+    out.push_str(&text[from..]);
 }
 
 /// `text` with the breaks of hyphenation exceptions written in: soft hyphens
@@ -90,6 +109,16 @@ mod tests {
         let (out, at) = escape("a#b 1. c//d");
         assert_eq!(out, r"a\#b 1\. c\/\/d");
         assert_eq!(at, [1, 6, 10, 12]);
+    }
+
+    #[test]
+    fn escapes_each_markup_character_and_no_other() {
+        for c in (0..=0x24fu32).filter_map(char::from_u32) {
+            let special = r##"\#*_`$<>@[]~-.'"/=+;("##.contains(c);
+            let (out, at) = escape(&format!("é{c}é"));
+            assert_eq!(out, if special { format!("é\\{c}é") } else { format!("é{c}é") });
+            assert_eq!(at, if special { vec![2] } else { vec![] });
+        }
     }
 
     #[test]

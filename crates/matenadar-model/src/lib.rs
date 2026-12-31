@@ -467,21 +467,23 @@ pub fn weekday(y: i64, m: u32, d: u32) -> u32 {
 impl Document {
     /// Reads a document from JSON, with the path of the first error.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let de = &mut serde_json::Deserializer::from_str(text);
-        let doc: Document = serde_path_to_error::deserialize(de).map_err(|e| {
-            let path = e.path().to_string();
-            format!("{path}: {}", e.into_inner())
-        })?;
-        if doc.matenadar != VERSION {
-            return Err(format!("matenadar: this engine reads model version \"{VERSION}\", not \"{}\"", doc.matenadar));
-        }
-        Ok(doc)
+        Self::of_this_version(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)))
     }
 
     /// Reads a document directly from an already-parsed JSON value, avoiding
     /// re-serialization while keeping path-annotated error messages.
     pub fn from_value(value: serde_json::Value) -> Result<Self, String> {
-        let doc: Document = serde_path_to_error::deserialize(value).map_err(|e| {
+        Self::read(&value)
+    }
+
+    /// Reads a document from a JSON value that is kept. (Everything read from
+    /// one is read by reference: the code for it is large, and once is enough.)
+    pub(crate) fn read(value: &serde_json::Value) -> Result<Self, String> {
+        Self::of_this_version(serde_path_to_error::deserialize(value))
+    }
+
+    fn of_this_version(read: Result<Self, serde_path_to_error::Error<serde_json::Error>>) -> Result<Self, String> {
+        let doc = read.map_err(|e| {
             let path = e.path().to_string();
             format!("{path}: {}", e.into_inner())
         })?;

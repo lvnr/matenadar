@@ -9,17 +9,17 @@
 //! layout (which belongs to the design), with repeated settings of one
 //! field folded into the last.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use matenadar_model::runs;
-use matenadar_model::walk::{Node, walk};
+use matenadar_model::walk::{Node, visit, visit_blocks};
 use matenadar_model::{Block, Document, Element, Item, Length, Op};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::caret::{Caret, TextLine};
 use crate::check::{CheckOptions, Issue, check_pages, document_issues};
-use crate::inspect::{Kind, Rect, items_on};
+use crate::inspect::{Found, Rect, What, is_drawn, rect_of};
 use crate::session::{EngineError, Session};
 
 /// Blocks whose words a manuscript holds, and their fields that are words.
@@ -72,6 +72,12 @@ pub struct Edited {
 pub struct NodeRef {
     pub id: String,
     pub kind: &'static str,
+}
+
+impl NodeRef {
+    fn of(n: &crate::generate::NodeRange) -> Self {
+        Self { id: n.id.clone(), kind: n.kind }
+    }
 }
 
 /// What is under a point.
@@ -233,7 +239,7 @@ impl Editor {
             return Err(engine("no operations"));
         }
         if self.base.is_none() {
-            self.base = Some(serde_json::to_value(self.session.document()).unwrap_or_default());
+            self.base = Some(self.session.json().clone());
         }
         let parts = ops.iter().map(|op| part.unwrap_or_else(|| self.part_of(op))).collect();
         let changes = self.session.apply_all(&ops)?;
@@ -316,21 +322,24 @@ impl Editor {
     /// Only nodes the document has count, not those the engine makes (a
     /// text frame's paragraphs).
     pub fn hit(&self, page: usize, x: f64, y: f64) -> Option<Hit> {
-        let ids = self.ids();
-        let items = items_on(&self.session, [page]);
-        let real = |i: &crate::inspect::Item| -> Vec<NodeRef> {
-            i.ancestors.iter().filter(|a| ids.contains(&a.0)).map(|(id, kind)| NodeRef { id: id.clone(), kind }).collect()
-        };
-        let (best, ancestors) = items
-            .iter()
-            .filter(|i| i.rect.contains(x, y, 1.0))
-            .map(|i| (i, real(i)))
-            .filter(|(_, a)| !a.is_empty())
-            .min_by(|a, b| a.0.rect.area().total_cmp(&b.0.rect.area()))?;
-        let NodeRef { id, kind } = ancestors[0].clone();
-        let rect = items.iter().filter(|i| i.ancestors.iter().any(|a| a.0 == id)).map(|i| i.rect).reduce(Rect::join).unwrap_or(best.rect);
-        let offset = match best.kind {
-            Kind::Text { .. } => self.session.locate(page, x, y).filter(|(n, _)| *n == id).map(|(_, o)| o),
+        let ids = self.session.ids();
+        let real = |n: &&crate::generate::NodeRange| ids.contains(&n.id);
+        // The smallest thing drawn there that belongs to a node.
+        let mut best: Option<Found> = None;
+        crate::inspect::visit(&self.session, page, &mut |f| {
+            if f.rect.contains(x, y, 1.0)
+                && best.as_ref().is_none_or(|b| f.rect.area().total_cmp(&b.rect.area()).is_lt())
+                && f.nodes(&self.session).any(|n| real(&n))
+            {
+                best = Some(f);
+            }
+        });
+        let best = best?;
+        let ancestors: Vec<NodeRef> = best.nodes(&self.session).filter(real).map(NodeRef::of).collect();
+        let NodeRef { id, kind } = ancestors.first()?.clone();
+        let rect = rect_of(&self.session, page, &id).unwrap_or(best.rect);
+        let offset = match best.what {
+            What::Text(..) => self.session.locate(page, x, y).filter(|(n, _)| *n == id).map(|(_, o)| o),
             _ => None,
         };
         Some(Hit {
@@ -339,55 +348,21 @@ impl Editor {
             page,
             rect,
             offset,
-            element: best.element.clone().filter(|e| ids.contains(&e.0)).map(|(id, kind)| NodeRef { id, kind }),
+            element: best.node_and_element(&self.session).1.filter(real).map(NodeRef::of),
             ancestors,
         })
     }
 
-    /// Every id the document gives a node.
-    fn ids(&self) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
-        walk(self.session.document(), &mut |_, n| {
-            let id = match n {
-                Node::Block(b) => {
-                    match b {
-                        Block::Row(r) => {
-                            for cell in &r.cells {
-                                if let Some(cid) = &cell.id {
-                                    out.insert(cid.clone());
-                                }
-                            }
-                        }
-                        Block::Grid(g) => {
-                            for cell in &g.cells {
-                                if let Some(cid) = &cell.id {
-                                    out.insert(cid.clone());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    b.id()
-                }
-                Node::Element(e) => e.id(),
-                Node::Item(i) => Some(i.id()),
-                Node::Inline(_) => None,
-            };
-            if let Some(id) = id {
-                out.insert(id.to_string());
-            }
-        });
-        out
-    }
-
     /// Where a node is: its extent on each page it reaches.
     pub fn rects(&self, id: &str) -> Vec<PageRect> {
+        let mut out = Vec::new();
+        if !is_drawn(&self.session, id) {
+            return out;
+        }
         let count = self.session.page_count();
         let start = self.session.position(id).map(|p| p.0).unwrap_or(1);
-        let mut out = Vec::new();
         for page in start..=count {
-            let rect = items_on(&self.session, [page]).iter().filter(|i| i.ancestors.iter().any(|a| a.0 == id)).map(|i| i.rect).reduce(Rect::join);
-            match rect {
+            match rect_of(&self.session, page, id) {
                 Some(rect) => out.push(PageRect { page, rect }),
                 None if !out.is_empty() => break,
                 None => {}
@@ -398,9 +373,15 @@ impl Editor {
 
     /// A node as JSON.
     pub fn node(&self, id: &str) -> Option<Value> {
-        let root = serde_json::to_value(self.session.document()).ok()?;
-        let at = matenadar_model::ops::find_id(&root, id)?;
-        root.pointer(&at).cloned()
+        self.find(id).map(|(_, node)| node.clone())
+    }
+
+    /// A node's place in the document's JSON, and the node there.
+    fn find(&self, id: &str) -> Option<(String, &Value)> {
+        let root = self.session.json();
+        let at = matenadar_model::ops::find_id(root, id)?;
+        let node = root.pointer(&at)?;
+        Some((at, node))
     }
 
     /// How many lines a paragraph sets in.
@@ -477,8 +458,8 @@ impl Editor {
     /// them, and where they start in it.
     pub fn join_block(&mut self, id: &str) -> Result<Joined, EngineError> {
         let node = self.words_block(id)?;
-        let root = serde_json::to_value(self.session.document()).map_err(|e| engine(e.to_string()))?;
-        let at = matenadar_model::ops::find_id(&root, id).ok_or_else(|| engine(format!("no node with id \"{id}\"")))?;
+        let root = self.session.json();
+        let (at, _) = self.find(id).ok_or_else(|| engine(format!("no node with id \"{id}\"")))?;
         let (list, index) = at.rsplit_once('/').unwrap_or_default();
         let prev = index.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).and_then(|i| root.pointer(&format!("{list}/{i}")));
         let Some(prev) = prev.filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("p" | "h"))) else {
@@ -622,7 +603,7 @@ impl Editor {
         let mut changed: BTreeSet<usize> = BTreeSet::new();
         let mut found: Option<(f64, Op, std::time::Duration)> = None;
         if self.base.is_none() {
-            self.base = Some(serde_json::to_value(self.session.document()).unwrap_or_default());
+            self.base = Some(self.session.json().clone());
         }
         for k in 1..=NUDGE_STEPS {
             let t = start + dir * NUDGE_STEP * k as f64;
@@ -672,7 +653,7 @@ impl Editor {
                     .clone()
                     .or_else(|| doc.design.master(&s.master).and_then(|m| m.style))
                     .or_else(|| doc.design.styles.contains_key("body").then(|| "body".to_string()));
-                matenadar_model::walk::blocks("", &s.flow, &mut |_, n| {
+                visit_blocks(&s.flow, &mut |n| {
                     if let Node::Block(Block::P(p)) = n
                         && p.id.as_deref() == Some(id)
                     {
@@ -703,7 +684,7 @@ impl Editor {
 
     fn kind_of(&self, id: &str) -> Option<&'static str> {
         let mut out = None;
-        walk(self.session.document(), &mut |_, n| {
+        visit(self.session.document(), &mut |n| {
             if out.is_some() {
                 return;
             }
@@ -779,6 +760,30 @@ impl Editor {
             _ => false,
         }
     }
+}
+
+/// Every id a document gives a node.
+pub(crate) fn ids_of(doc: &Document) -> HashSet<String> {
+    let mut out = HashSet::new();
+    visit(doc, &mut |n| {
+        let id = match n {
+            Node::Block(b) => {
+                match b {
+                    Block::Row(r) => out.extend(r.cells.iter().filter_map(|c| c.id.clone())),
+                    Block::Grid(g) => out.extend(g.cells.iter().filter_map(|c| c.id.clone())),
+                    _ => {}
+                }
+                b.id()
+            }
+            Node::Element(e) => e.id(),
+            Node::Item(i) => Some(i.id()),
+            Node::Inline(_) => None,
+        };
+        if let Some(id) = id {
+            out.insert(id.to_string());
+        }
+    });
+    out
 }
 
 /// Equal JSON, with 59 and 59.0 the same number.

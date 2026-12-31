@@ -7,19 +7,29 @@ use matenadar_model::units::{Color, num};
 /// A Typst string literal.
 pub fn str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => {}
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    push_str_lit(&mut out, s);
     out
+}
+
+/// Writes `s` to `out` as [`str_lit`] does.
+pub fn push_str_lit(out: &mut String, s: &str) {
+    out.push('"');
+    let mut from = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let written = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "",
+            b'\t' => "\\t",
+            _ => continue,
+        };
+        out.push_str(&s[from..i]);
+        out.push_str(written);
+        from = i + 1;
+    }
+    out.push_str(&s[from..]);
+    out.push('"');
 }
 
 /// A length, scaled by the Typst variable `k` when `scaled`.
@@ -432,6 +442,7 @@ mod tests {
     #[test]
     fn writes_strings_and_strokes() {
         assert_eq!(str_lit("a \"b\" \\ c\n"), r#""a \"b\" \\ c\n""#);
+        assert_eq!(str_lit("\r\n\té – ü\r"), r#""\n\té – ü""#);
         let names = indexmap::IndexMap::from([("ink".to_string(), Color("#112233".into()))]);
         let spots = indexmap::IndexMap::from([(
             "foil".to_string(),

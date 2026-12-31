@@ -328,6 +328,11 @@ export interface MatenadarApi {
 export declare class Matenadar implements MatenadarApi {
   /** Loads the module; defaults to the bundled `matenadar.wasm` when omitted. */
   static load(source?: Response | Promise<Response> | BufferSource | WebAssembly.Module | URL | string): Promise<Matenadar>;
+  /**
+   * Readies the engine's code for the first document (some 50 ms), for when there is time before
+   * it: it then opens up to three times sooner. `MatenadarClient`'s worker does it by itself.
+   */
+  warmUp(): void;
   assets(doc: MatenadarDocument): { fonts: string[]; files: string[] };
   addFont(data: Bytes): number;
   addFile(path: string, data: Bytes): void;

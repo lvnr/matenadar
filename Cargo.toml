@@ -5,7 +5,7 @@ members = ["crates/*"]
 default-members = ["crates/matenadar-model", "crates/matenadar-typst", "crates/matenadar-epub", "crates/matenadar"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Levon Arakelyan"]
@@ -15,9 +15,9 @@ readme = "README.md"
 keywords = ["typesetting", "typst", "pdf", "epub", "books"]
 
 [workspace.dependencies]
-matenadar-model = { version = "0.6.0", path = "crates/matenadar-model" }
-matenadar-typst = { version = "0.6.0", path = "crates/matenadar-typst", default-features = false }
-matenadar-epub = { version = "0.6.0", path = "crates/matenadar-epub", default-features = false }
+matenadar-model = { version = "0.7.0", path = "crates/matenadar-model" }
+matenadar-typst = { version = "0.7.0", path = "crates/matenadar-typst", default-features = false }
+matenadar-epub = { version = "0.7.0", path = "crates/matenadar-epub", default-features = false }
 matenadar-wasm = { path = "crates/matenadar-wasm" }
 anyhow = "1"
 rayon = "1.12.0"
@@ -25,6 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 indexmap = { version = "2", features = ["serde"] }
 typst = "=0.15.1"
+typst-eval = "=0.15.1"
 typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
 typst-svg = "=0.15.1"
@@ -51,7 +52,9 @@ lto = "thin"
 strip = true
 codegen-units = 1
 
-# The WebAssembly build: balanced size and runtime speed.
+# The WebAssembly build: small, but for what works on pixels and bytes, which is
+# made for speed. The level of matenadar-wasm decides for the whole module whether
+# loops are vectorised at all.
 [profile.wasm]
 inherits = "release"
 opt-level = "s"
@@ -59,3 +62,21 @@ lto = true
 strip = true
 codegen-units = 1
 panic = "abort"
+
+[profile.wasm.package]
+matenadar-wasm = { opt-level = 3 }
+matenadar-typst = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+pixglyph = { opt-level = 3 }
+typst-render = { opt-level = 3 }
+resvg = { opt-level = 3 }
+image = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+png = { opt-level = 3 }
+zune-core = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+simd-adler32 = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }

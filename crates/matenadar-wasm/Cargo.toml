@@ -23,4 +23,5 @@ matenadar-model.workspace = true
 matenadar-typst.workspace = true
 matenadar-epub.workspace = true
 typst.workspace = true
+serde.workspace = true
 serde_json.workspace = true

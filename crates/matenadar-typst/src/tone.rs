@@ -32,6 +32,34 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
     (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64).round().clamp(0.0, 255.0) as u8
 }
 
+/// The `luma` of each pixel, one after another.
+fn lumas<const N: usize>(pixels: &[u8], out: &mut [u8]) {
+    const SOME: usize = 32;
+    let pixels = pixels.as_chunks::<N>().0;
+    for (pixels, out) in pixels.chunks(SOME).zip(out.chunks_mut(SOME)) {
+        let mut halves = false;
+        for (px, out) in pixels.iter().zip(out.iter_mut()) {
+            // In parts of 5000, and a half, for the whole ones to be the rounded value.
+            let parts = 1063 * px[0] as u32 + 3576 * px[1] as u32 + 361 * px[2] as u32 + 2500;
+            let whole = ((parts as f32 + 0.5) * (1.0 / 5000.0)) as u32;
+            // What is just between two values, `luma` rounds either way.
+            halves |= whole * 5000 == parts;
+            *out = whole as u8;
+        }
+        if halves {
+            for (px, out) in pixels.iter().zip(out) {
+                *out = luma(px[0], px[1], px[2]);
+            }
+        }
+    }
+}
+
+/// `value`, from 0 to 255, rounded, halves up.
+fn rounded(value: f64) -> u8 {
+    let whole = value as u8;
+    whole + (value - whole as f64 >= 0.5) as u8
+}
+
 /// Applies an optional filter and optional opacity scaling (`< 1.0`) to a
 /// decoded image in a single pass.
 pub fn apply_image(img: &DynamicImage, f: Option<&Filter>, opacity: f64) -> DynamicImage {
@@ -40,48 +68,55 @@ pub fn apply_image(img: &DynamicImage, f: Option<&Filter>, opacity: f64) -> Dyna
     if !has_filter && !fade {
         return img.clone();
     }
-    let lut = f.map(curve);
+    let tones = f.map_or_else(|| std::array::from_fn(|i| i as u8), curve);
+    let fades: [u8; 256] = std::array::from_fn(|a| if fade { rounded(a as f64 * opacity.max(0.0)) } else { a as u8 });
     let gray = f.is_some_and(|flt| flt.gray);
     let alpha = img.color().has_alpha() || fade;
     match (gray, alpha) {
         (true, false) => {
-            let rgb = img.to_rgb8();
-            let lut = lut.expect("gray implies filter");
+            let own;
+            let rgb = match img.as_rgb8() {
+                Some(rgb) => rgb,
+                None => {
+                    own = img.to_rgb8();
+                    &own
+                }
+            };
             let mut out = image::GrayImage::new(rgb.width(), rgb.height());
-            for (o, p) in out.as_mut().iter_mut().zip(rgb.as_raw().chunks_exact(3)) {
-                *o = lut[luma(p[0], p[1], p[2]) as usize];
+            lumas::<3>(rgb.as_raw(), &mut out);
+            for v in out.iter_mut() {
+                *v = tones[*v as usize];
             }
             DynamicImage::ImageLuma8(out)
         }
         (true, true) => {
             let rgba = img.to_rgba8();
-            let lut = lut.expect("gray implies filter");
+            let mut lines = vec![0; rgba.width() as usize * rgba.height() as usize];
+            lumas::<4>(rgba.as_raw(), &mut lines);
             let mut out = image::GrayAlphaImage::new(rgba.width(), rgba.height());
-            for (o, p) in out.as_mut().chunks_exact_mut(2).zip(rgba.as_raw().chunks_exact(4)) {
-                o[0] = lut[luma(p[0], p[1], p[2]) as usize];
-                o[1] = if fade { (p[3] as f64 * opacity).round().clamp(0.0, 255.0) as u8 } else { p[3] };
+            let pixels = rgba.as_chunks::<4>().0.iter().zip(&lines);
+            for (out, (px, luma)) in out.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                *out = [tones[*luma as usize], fades[px[3] as usize]];
             }
             DynamicImage::ImageLumaA8(out)
         }
         (false, false) => {
             let mut rgb = img.to_rgb8();
-            if let Some(lut) = lut {
-                for b in rgb.as_mut() {
-                    *b = lut[*b as usize];
-                }
+            for v in rgb.iter_mut() {
+                *v = tones[*v as usize];
             }
             DynamicImage::ImageRgb8(rgb)
         }
         (false, true) => {
             let mut rgba = img.to_rgba8();
-            for px in rgba.as_mut().chunks_exact_mut(4) {
-                if let Some(lut) = lut {
-                    px[0] = lut[px[0] as usize];
-                    px[1] = lut[px[1] as usize];
-                    px[2] = lut[px[2] as usize];
+            if has_filter {
+                for [r, g, b, _] in rgba.as_chunks_mut::<4>().0 {
+                    [*r, *g, *b] = [tones[*r as usize], tones[*g as usize], tones[*b as usize]];
                 }
-                if fade {
-                    px[3] = (px[3] as f64 * opacity).round().clamp(0.0, 255.0) as u8;
+            }
+            if fade {
+                for [_, _, _, a] in rgba.as_chunks_mut::<4>().0 {
+                    *a = fades[*a as usize];
                 }
             }
             DynamicImage::ImageRgba8(rgba)
@@ -272,6 +307,7 @@ pub fn apply_image_full(
 
     let has_feather = m.feather_x > 0.0 || m.feather_y > 0.0;
     let ellipse_fw = (m.feather_x.max(m.feather_y) * 2.0).clamp(1e-6, 1.0);
+    let ellipse_solid = (1.0 - ellipse_fw).powi(2) - 1e-9;
     let grad = m.gradient.as_ref().map(PreparedGradient::from_resolved);
     let ext = if m.mask_src.is_some() {
         mask_bytes.and_then(|b| PreparedMaskImage::decode(b, m.mask_alpha_mode))
@@ -279,25 +315,33 @@ pub fn apply_image_full(
         None
     };
 
-    let eval_mask = |u: f64, v: f64| -> f64 {
+    let (w, h) = (w as usize, h as usize);
+    let inv_w = 1.0 / w as f64;
+    let inv_h = 1.0 / h as f64;
+    // How far a rectangle's feather lets each place along a side show.
+    let along = |t: f64, feather: f64| {
+        if feather > 0.0 { smoothstep((t.min(1.0 - t) / feather).clamp(0.0, 1.0)) } else { 1.0 }
+    };
+    let across: Vec<f64> = (0..w).map(|x| along((x as f64 + 0.5) * inv_w, m.feather_x)).collect();
+
+    // The mask at the middle of a pixel in column `x`, whose row lets `sy` show.
+    let eval_mask = |x: usize, v: f64, sy: f64| -> f64 {
+        let u = (x as f64 + 0.5) * inv_w;
         let mut mask_val = 1.0f64;
         if has_feather {
             if m.shape_ellipse {
-                let d = ((u - 0.5) / 0.5).hypot((v - 0.5) / 0.5);
-                let t = ((1.0 - d) / ellipse_fw).clamp(0.0, 1.0);
-                mask_val *= smoothstep(t);
+                let (dx, dy) = ((u - 0.5) / 0.5, (v - 0.5) / 0.5);
+                // Only near the edge does it take the distance itself.
+                let square = dx * dx + dy * dy;
+                mask_val *= if square > 1.0 + 1e-9 {
+                    0.0
+                } else if square < ellipse_solid {
+                    1.0
+                } else {
+                    smoothstep(((1.0 - dx.hypot(dy)) / ellipse_fw).clamp(0.0, 1.0))
+                };
             } else {
-                let sx = if m.feather_x > 0.0 {
-                    smoothstep((u.min(1.0 - u) / m.feather_x).clamp(0.0, 1.0))
-                } else {
-                    1.0
-                };
-                let sy = if m.feather_y > 0.0 {
-                    smoothstep((v.min(1.0 - v) / m.feather_y).clamp(0.0, 1.0))
-                } else {
-                    1.0
-                };
-                mask_val *= sx * sy;
+                mask_val *= across[x] * sy;
             }
         }
         if let Some(g) = &grad {
@@ -312,34 +356,23 @@ pub fn apply_image_full(
         mask_val.clamp(0.0, 1.0)
     };
 
-    let (w, h) = (w as usize, h as usize);
-    let inv_w = 1.0 / w as f64;
-    let inv_h = 1.0 / h as f64;
-    if !base.color().has_color() {
-        let mut la = base.to_luma_alpha8();
-        let raw = la.as_mut();
-        for y in 0..h {
+    // `raw`'s pixels are `n` bytes each, the last their alpha.
+    let fade = |raw: &mut [u8], n: usize| {
+        for (y, row) in raw.chunks_exact_mut(w * n).enumerate() {
             let v = (y as f64 + 0.5) * inv_h;
-            let row = y * w * 2;
-            for x in 0..w {
-                let u = (x as f64 + 0.5) * inv_w;
-                let a = &mut raw[row + x * 2 + 1];
-                *a = (*a as f64 * eval_mask(u, v)).round().clamp(0.0, 255.0) as u8;
+            let sy = along(v, m.feather_y);
+            for (x, a) in row.iter_mut().skip(n - 1).step_by(n).enumerate() {
+                *a = rounded(*a as f64 * eval_mask(x, v, sy));
             }
         }
+    };
+    if !base.color().has_color() {
+        let mut la = base.into_luma_alpha8();
+        fade(&mut la, 2);
         DynamicImage::ImageLumaA8(la)
     } else {
-        let mut rgba = base.to_rgba8();
-        let raw = rgba.as_mut();
-        for y in 0..h {
-            let v = (y as f64 + 0.5) * inv_h;
-            let row = y * w * 4;
-            for x in 0..w {
-                let u = (x as f64 + 0.5) * inv_w;
-                let a = &mut raw[row + x * 4 + 3];
-                *a = (*a as f64 * eval_mask(u, v)).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+        let mut rgba = base.into_rgba8();
+        fade(&mut rgba, 4);
         DynamicImage::ImageRgba8(rgba)
     }
 }
@@ -364,18 +397,27 @@ pub fn apply_with_mask(
     mask: Option<&ResolvedImageMask>,
     mask_bytes: Option<&[u8]>,
 ) -> Option<(Vec<u8>, &'static str)> {
-    let format = image::guess_format(data).ok()?;
-    let img = image::load_from_memory(data).ok()?;
-    let out = apply_image_full(&img, f, opacity, mask, mask_bytes);
-    let alpha = out.color().has_alpha();
-    if format == image::ImageFormat::Jpeg && !alpha {
-        let mut bytes = Vec::new();
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92);
-        out.write_with_encoder(enc).ok()?;
-        Some((bytes, "jpg"))
+    let (out, jpeg) = toned(data, f, opacity, mask, mask_bytes)?;
+    if jpeg {
+        Some((crate::jpeg::encode_image(&out, 92).ok()?, "jpg"))
     } else {
         Some((encode_fast_png(&out)?, "png"))
     }
+}
+
+/// The pixels `apply_with_mask` encodes, and whether it makes a JPEG of them.
+pub(crate) fn toned(
+    data: &[u8],
+    f: Option<&Filter>,
+    opacity: f64,
+    mask: Option<&ResolvedImageMask>,
+    mask_bytes: Option<&[u8]>,
+) -> Option<(DynamicImage, bool)> {
+    let format = image::guess_format(data).ok()?;
+    let img = image::load_from_memory(data).ok()?;
+    let out = apply_image_full(&img, f, opacity, mask, mask_bytes);
+    let jpeg = format == image::ImageFormat::Jpeg && !out.color().has_alpha();
+    Some((out, jpeg))
 }
 
 /// The picture in `data` (PNG, JPEG, GIF or WebP) with `filter` and optional
@@ -545,6 +587,29 @@ mod tests {
     fn solid_rgb(w: u32, h: u32) -> DynamicImage {
         let img = image::RgbImage::from_pixel(w, h, image::Rgb([180, 120, 60]));
         DynamicImage::ImageRgb8(img)
+    }
+
+    #[test]
+    fn many_lumas_at_once_are_the_same_lumas() {
+        // Every value of blue under a good part of the others, where sums that end in a half are.
+        let pixels: Vec<[u8; 3]> = (0..=255).step_by(5).flat_map(|r| (0..=255).step_by(3).flat_map(move |g| (0..=255).map(move |b| [r, g, b]))).collect();
+        let mut out = vec![0; pixels.len()];
+        lumas::<3>(pixels.as_flattened(), &mut out);
+        let mut halves = 0;
+        for ([r, g, b], out) in pixels.into_iter().zip(out) {
+            assert_eq!(out, luma(r, g, b), "{r} {g} {b}");
+            halves += ((2126 * r as u32 + 7152 * g as u32 + 722 * b as u32) % 10_000 == 5000) as u32;
+        }
+        assert!(halves > 100, "{halves}");
+    }
+
+    #[test]
+    fn a_value_is_rounded_as_the_language_rounds_it() {
+        let below = |v: f64| f64::from_bits(v.to_bits() - 1);
+        for v in (0..=510).map(|v| v as f64 / 2.0).flat_map(|v| [v, below(v.max(1e-300)), (v + 1e-13).min(255.0)]) {
+            assert_eq!(rounded(v), v.round() as u8, "{v}");
+        }
+        assert_eq!(rounded(f64::NAN), 0);
     }
 
     #[test]

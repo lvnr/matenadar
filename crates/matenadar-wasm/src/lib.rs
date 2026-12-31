@@ -15,6 +15,7 @@
 //! - `mt_call(request)`: `{"method": …, "params": {…}}`, much as in
 //!   `matenadar serve`. Results are JSON, except `svg` (text) and `png`
 //!   and `pdf` (bytes).
+//! - `mt_warm()`: readies the engine's code while there is no document yet.
 //!
 //! Methods (`js/matenadar.js` names them in camelCase):
 //!
@@ -42,12 +43,15 @@ use std::sync::Arc;
 
 use matenadar_model::{Document, Op};
 use matenadar_typst::{CheckOptions, Editor, Files, Fonts, Paths, PdfAttachmentData, PdfOptions, Session, check, inspect};
+use serde::Serialize;
 use serde_json::{Value, json};
 use typst::foundations::Bytes;
+use typst::text::Font;
 
 #[derive(Default)]
 struct Engine {
-    fonts: Vec<Bytes>,
+    /// Every face of the font files given.
+    fonts: Vec<Font>,
     /// The font set, built when a document opens; a new font drops it.
     built: Option<Arc<Fonts>>,
     files: Files,
@@ -60,12 +64,16 @@ thread_local! {
 }
 
 enum Out {
-    Json(Value),
     Text(String),
     Bytes(Vec<u8>),
 }
 
 type Result<T> = std::result::Result<T, String>;
+
+/// A result as JSON.
+fn json_of(value: impl Serialize) -> Out {
+    Out::Text(serde_json::to_string(&value).expect("results can be written as JSON"))
+}
 
 /// A buffer of `len` bytes for the host to fill and pass to a call.
 #[unsafe(no_mangle)]
@@ -112,7 +120,6 @@ unsafe fn take(ptr: *mut u8, len: usize) -> Vec<u8> {
 fn run(f: impl FnOnce(&mut Engine) -> Result<Out>) -> u32 {
     ENGINE.with_borrow_mut(|e| {
         let (status, result) = match f(e) {
-            Ok(Out::Json(v)) => (0, v.to_string().into_bytes()),
             Ok(Out::Text(t)) => (0, t.into_bytes()),
             Ok(Out::Bytes(b)) => (0, b),
             Err(msg) => (1, msg.into_bytes()),
@@ -130,14 +137,14 @@ fn run(f: impl FnOnce(&mut Engine) -> Result<Out>) -> u32 {
 pub unsafe extern "C" fn mt_font(ptr: *mut u8, len: usize) -> u32 {
     let data = unsafe { take(ptr, len) };
     run(|e| {
-        let bytes = Bytes::new(data);
-        let faces = typst::text::Font::iter(bytes.clone()).count();
+        let before = e.fonts.len();
+        e.fonts.extend(Font::iter(Bytes::new(data)));
+        let faces = e.fonts.len() - before;
         if faces == 0 {
             return Err("not a font file".into());
         }
-        e.fonts.push(bytes);
         e.built = None;
-        Ok(Out::Json(json!({"faces": faces})))
+        Ok(json_of(json!({"faces": faces})))
     })
 }
 
@@ -155,7 +162,7 @@ pub unsafe extern "C" fn mt_file(path: *mut u8, path_len: usize, data: *mut u8, 
             return Err(format!("file paths may not leave the asset root: {path}"));
         }
         e.files.give(&path, data);
-        Ok(Out::Json(json!(true)))
+        Ok(json_of(true))
     })
 }
 
@@ -167,14 +174,56 @@ pub unsafe extern "C" fn mt_file(path: *mut u8, path_len: usize, data: *mut u8, 
 pub unsafe extern "C" fn mt_call(ptr: *mut u8, len: usize) -> u32 {
     let request = unsafe { take(ptr, len) };
     run(|e| {
-        let req: Value = serde_json::from_slice(&request).map_err(|err| format!("the request is not JSON: {err}"))?;
+        let mut req: Value = serde_json::from_slice(&request).map_err(|err| format!("the request is not JSON: {err}"))?;
+        drop(request);
+        let mut params = req.get_mut("params").map(Value::take).unwrap_or_default();
+        let doc = params.get_mut("doc").map(Value::take);
         let method = req.get("method").and_then(Value::as_str).ok_or("the request has no method")?;
-        e.call(method, req.get("params").unwrap_or(&Value::Null))
+        e.call(method, &params, doc)
     })
 }
 
+/// Opens and draws a small page of its own and forgets it again. Hosts compile a function
+/// when it is first called, and that is half of what a first short document waits for: a
+/// host with time to spare before it (its fonts are on their way, say) can have it done by
+/// then. With a document open there is nothing to ready. Leaves the last result as it is.
+#[unsafe(no_mangle)]
+pub extern "C" fn mt_warm() {
+    if ENGINE.with_borrow(|e| e.editor.is_some()) {
+        return;
+    }
+    let words = "A page of ordinary words, with no font to set them in.";
+    let doc = json!({
+        "matenadar": "1",
+        "meta": {"title": words},
+        "design": {
+            "base": {"font": "None", "size": 11, "line_height": 1.4, "align": "justify", "hyphenate": true},
+            "masters": {"m": {"width": 360, "height": 576, "margins": {"top": 54, "bottom": 54, "inside": 54, "outside": 54}}}
+        },
+        "content": [
+            {"type": "section", "id": "s", "master": "m", "flow": [
+                {"type": "p", "id": "p", "content": [words, {"text": "some of them", "em": true}, "."]}
+            ]},
+            {"type": "page", "id": "q", "master": "m", "elements": [
+                {"type": "rect", "id": "b", "x": 10, "y": 10, "w": 50, "h": 50, "fill": "#ff0000"},
+                {"type": "text", "id": "t", "x": 40, "y": 40, "w": 200, "h": 90, "text": words}
+            ]}
+        ]
+    });
+    let mut engine = Engine::default();
+    let _ = engine.call("open", &Value::Null, Some(doc));
+    let _ = engine.call("svg", &json!({"page": 1}), None);
+    let _ = engine.call("close", &Value::Null, None);
+}
+
 impl Engine {
-    fn call(&mut self, method: &str, p: &Value) -> Result<Out> {
+    /// The font set, built once for the faces given.
+    fn font_set(&mut self) -> Arc<Fonts> {
+        self.built.get_or_insert_with(|| Arc::new(Fonts::from_faces(self.fonts.iter().cloned(), true))).clone()
+    }
+
+    /// Calls a method with its parameters, and with the document that was among them.
+    fn call(&mut self, method: &str, p: &Value, doc: Option<Value>) -> Result<Out> {
         let str_of = |k: &str| p.get(k).and_then(Value::as_str);
         let num_of = |k: &str| p.get(k).and_then(Value::as_f64).ok_or_else(|| format!("{method} needs {k}"));
         let id_of = || str_of("id").ok_or_else(|| format!("{method} needs id"));
@@ -182,7 +231,7 @@ impl Engine {
         match method {
             "clear_files" => {
                 self.files.clear();
-                return Ok(Out::Json(json!(true)));
+                return Ok(json_of(true));
             }
             "add_file_meta" => {
                 let path = str_of("path").ok_or("add_file_meta needs path")?;
@@ -198,7 +247,7 @@ impl Engine {
                     .map(|s| typst::utils::hash128(s.as_bytes()))
                     .unwrap_or_else(|| typst::utils::hash128(&(path, width, height)));
                 self.files.give_meta(path, width, height, dpi, hash);
-                return Ok(Out::Json(json!(true)));
+                return Ok(json_of(true));
             }
             "add_files_meta" => {
                 let entries = p.get("entries").and_then(Value::as_array).ok_or("add_files_meta needs entries")?;
@@ -219,16 +268,16 @@ impl Engine {
                     self.files.give_meta(path, width, height, dpi, hash);
                     added += 1;
                 }
-                return Ok(Out::Json(json!({"added": added})));
+                return Ok(json_of(json!({"added": added})));
             }
             "assets" => {
-                let raw = p.get("doc").ok_or("assets needs doc")?;
-                let doc = Document::from_value(raw.clone())?;
-                return Ok(Out::Json(json!({"fonts": doc.fonts, "files": Document::assets_in_value(raw)})));
+                let raw = doc.ok_or("assets needs doc")?;
+                let files = Document::assets_in_value(&raw);
+                let doc = Document::from_value(raw)?;
+                return Ok(json_of(json!({"fonts": doc.fonts, "files": files})));
             }
             "open" => {
-                let raw = p.get("doc").ok_or("open needs doc")?;
-                let doc = Document::from_value(raw.clone())?;
+                let doc = Document::from_value(doc.ok_or("open needs doc")?)?;
                 let problems = matenadar_model::validate(&doc);
                 if !problems.is_empty() {
                     return Err(format!("the document has problems: {}", json!(problems)));
@@ -241,24 +290,23 @@ impl Engine {
                 self.editor = None;
                 self.result = Vec::new();
                 matenadar_typst::evict_cache();
-                let fonts = self.built.get_or_insert_with(|| Arc::new(Fonts::from_data(self.fonts.iter().cloned()))).clone();
+                let fonts = self.font_set();
                 let paths = Paths { root: PathBuf::new(), font_dirs: vec![], system_fonts: false };
                 let s = Session::with_files(doc, paths, fonts, self.files.clone()).map_err(|e| e.to_string())?;
                 let editor = if defer_check { Editor::new_deferred(s, opts) } else { Editor::new(s, opts) };
                 let diagnostics = if defer_check { Vec::new() } else { editor.diagnostics() };
                 let out = json!({"pages": editor.session().page_count(), "problems": editor.session().problems(), "warnings": editor.session().warnings(), "diagnostics": diagnostics});
                 self.editor = Some(editor);
-                return Ok(Out::Json(out));
+                return Ok(json_of(out));
             }
             "fonts" => {
-                let fonts = self.built.get_or_insert_with(|| Arc::new(Fonts::from_data(self.fonts.iter().cloned())));
-                return Ok(Out::Json(json!(fonts.families())));
+                return Ok(json_of(self.font_set().families()));
             }
             "close" => {
                 self.editor = None;
                 self.result = Vec::new();
                 matenadar_typst::evict_cache();
-                return Ok(Out::Json(json!(true)));
+                return Ok(json_of(true));
             }
             _ => {}
         }
@@ -271,18 +319,14 @@ impl Engine {
                 _ => Ok(100.0 / 72.0),
             }
         };
-        let edited = |r: std::result::Result<matenadar_typst::editor::Edited, matenadar_typst::EngineError>| r.map(|x| Out::Json(json!(x))).map_err(|e| e.to_string());
+        let edited = |r: std::result::Result<matenadar_typst::editor::Edited, matenadar_typst::EngineError>| r.map(json_of).map_err(|e| e.to_string());
         Ok(match method {
-            "pages" => Out::Json(json!(e.session().pages())),
+            "pages" => json_of(e.session().page_infos()),
             "spreads" => {
                 let n = e.session().page_count();
-                let mut spreads = vec![json!([1])];
-                let mut p = 2;
-                while p <= n {
-                    spreads.push(if p < n { json!([p, p + 1]) } else { json!([p]) });
-                    p += 2;
-                }
-                Out::Json(json!(spreads))
+                let mut spreads = vec![vec![1]];
+                spreads.extend((2..=n).step_by(2).map(|p| (p..=n.min(p + 1)).collect()));
+                json_of(spreads)
             }
             "svg" => Out::Text(e.session().svg(page()?, bleed).ok_or("no such page")?),
             "png" => {
@@ -299,7 +343,7 @@ impl Engine {
             "blank_pages" => {
                 let dpi = p.get("dpi").and_then(Value::as_f64).unwrap_or(24.0) as f32;
                 let threshold = p.get("threshold").and_then(Value::as_f64).unwrap_or(0.0004);
-                Out::Json(json!(e.session().blank_pages(dpi, threshold)))
+                json_of(e.session().blank_pages(dpi, threshold))
             }
             "rgba" => {
                 let (w, h, data) = e.session().rgba(page()?, scale()?, bleed).ok_or("no such page")?;
@@ -313,26 +357,26 @@ impl Engine {
                 let opts = pdf_options(e.session(), p)?;
                 Out::Bytes(e.session().pdf_with_options(&opts).map_err(|e| e.to_string())?)
             }
-            "notes" => Out::Json(json!(e.session().notes(page()?))),
-            "fingerprint" => Out::Json(json!(e.session().fingerprints())),
-            "fonts_used" => Out::Json(json!(e.session().fonts_used())),
-            "hit" => Out::Json(json!(e.hit(page()?, num_of("x")?, num_of("y")?))),
-            "rects" => Out::Json(json!(e.rects(id_of()?))),
-            "node" => Out::Json(e.node(id_of()?).unwrap_or(Value::Null)),
-            "lines" => Out::Json(json!(e.lines(id_of()?))),
-            "locate" => Out::Json(match e.session().locate(page()?, num_of("x")?, num_of("y")?) {
+            "notes" => json_of(e.session().notes(page()?)),
+            "fingerprint" => json_of(e.session().fingerprints()),
+            "fonts_used" => json_of(e.session().fonts_used()),
+            "hit" => json_of(e.hit(page()?, num_of("x")?, num_of("y")?)),
+            "rects" => json_of(e.rects(id_of()?)),
+            "node" => json_of(e.node(id_of()?)),
+            "lines" => json_of(e.lines(id_of()?)),
+            "locate" => json_of(match e.session().locate(page()?, num_of("x")?, num_of("y")?) {
                 Some((node, offset)) => json!({"node": node, "offset": offset}),
                 None => Value::Null,
             }),
-            "position" => Out::Json(match e.session().position(id_of()?) {
+            "position" => json_of(match e.session().position(id_of()?) {
                 Some((page, x, y)) => json!({"page": page, "x": x, "y": y}),
                 None => Value::Null,
             }),
             "layout" => {
                 let wanted: Option<Vec<usize>> = p.get("pages").and_then(|v| serde_json::from_value(v.clone()).ok());
-                Out::Json(json!(inspect::report_on(e.session(), wanted.as_deref())))
+                json_of(inspect::report_on(e.session(), wanted.as_deref()))
             }
-            "document" => Out::Json(json!(e.document())),
+            "document" => json_of(e.session().json()),
             "apply" => {
                 let ops: Vec<Op> = serde_json::from_value(p.get("ops").cloned().unwrap_or(json!([]))).map_err(|e| e.to_string())?;
                 match p.get("part").and_then(Value::as_str) {
@@ -353,18 +397,18 @@ impl Engine {
             }
             "nudge" => {
                 let lines = p.get("lines").and_then(Value::as_i64).ok_or("nudge needs lines")?;
-                Out::Json(json!(e.nudge(id_of()?, lines as i32).map_err(|e| e.to_string())?))
+                json_of(e.nudge(id_of()?, lines as i32).map_err(|e| e.to_string())?)
             }
-            "caret" => Out::Json(json!(e.caret(id_of()?, num_of("offset")? as usize, p.get("upstream").and_then(Value::as_bool).unwrap_or(false)))),
-            "offset_at" => Out::Json(json!(e.offset_at(id_of()?, page()?, num_of("x")?, num_of("y")?))),
-            "selection_rects" => Out::Json(json!(e.selection_rects(id_of()?, num_of("start")? as usize, num_of("end")? as usize))),
-            "text_lines" => Out::Json(json!(e.text_lines(id_of()?))),
+            "caret" => json_of(e.caret(id_of()?, num_of("offset")? as usize, p.get("upstream").and_then(Value::as_bool).unwrap_or(false))),
+            "offset_at" => json_of(e.offset_at(id_of()?, page()?, num_of("x")?, num_of("y")?)),
+            "selection_rects" => json_of(e.selection_rects(id_of()?, num_of("start")? as usize, num_of("end")? as usize)),
+            "text_lines" => json_of(e.text_lines(id_of()?)),
             "split_block" => {
                 let offset = num_of("offset")? as usize;
                 let end = p.get("end").and_then(Value::as_f64).map_or(offset, |n| n as usize);
                 edited(e.split_block(id_of()?, offset, end, str_of("new_id").ok_or("split_block needs new_id")?))?
             }
-            "join_block" => Out::Json(json!(e.join_block(id_of()?).map_err(|e| e.to_string())?)),
+            "join_block" => json_of(e.join_block(id_of()?).map_err(|e| e.to_string())?),
             "mark_text" => edited(e.mark_text(
                 id_of()?,
                 num_of("start")? as usize,
@@ -372,19 +416,19 @@ impl Engine {
                 str_of("field").ok_or("mark_text needs field")?,
                 p.get("value").cloned().unwrap_or(Value::Null),
             ))?,
-            "source" => Out::Json(json!(e.session().source_export())),
+            "source" => json_of(e.session().source_export()),
             "undo" => edited(e.undo())?,
             "redo" => edited(e.redo())?,
-            "diagnostics" => Out::Json(json!(e.ensure_checked())),
-            "check" => Out::Json(json!(check(e.session(), &check_options(p)?))),
+            "diagnostics" => json_of(e.ensure_checked()),
+            "check" => json_of(check(e.session(), &check_options(p)?)),
             "epub" => {
                 let fonts = self.built.clone().ok_or("open a document first")?;
                 Out::Bytes(epub(e.session(), fonts, p)?)
             }
-            "patch" => Out::Json(json!(e.patch())),
+            "patch" => json_of(e.patch()),
             "rebase" => {
                 e.rebase();
-                Out::Json(json!(true))
+                json_of(true)
             }
             other => return Err(format!("unknown method \"{other}\"")),
         })

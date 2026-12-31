@@ -1,8 +1,12 @@
 // The engine in a worker, so layout never blocks the page. client.js
 // starts it and forwards calls: {id, method, args} in, {id, result} or
-// {id, error} out. Bytes travel as transferred buffers.
+// {id, error} out. Bytes travel as transferred buffers. Between loading and
+// the first document, while the page gets its fonts, the engine warms up.
 
 import { Matenadar } from "./matenadar.browser.js";
+
+/** How long to let what the page has ready go first, in ms. */
+const PATIENCE = 5;
 
 let mt = null;
 
@@ -12,6 +16,13 @@ self.onmessage = async (event) => {
     if (method === "load") {
       mt = await Matenadar.load(args[0]);
       self.postMessage({ id, result: true });
+      setTimeout(() => {
+        try {
+          mt.warmUp();
+        } catch {
+          // Nobody asked for it: if the engine is at fault, the page's own calls will say so.
+        }
+      }, PATIENCE);
       return;
     }
     if (!mt) throw new Error("the engine is still loading");
